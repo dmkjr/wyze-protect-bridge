@@ -559,9 +559,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   <dialog id="adopt-modal">
     <h2>Adopt into UniFi Protect &amp; Keystone AI</h2>
-    <p>Enable <strong>Discover Third-Party Cameras</strong> in UniFi Protect → Settings → System → Advanced. Cameras auto-appear via WS-Discovery, or use the <strong>?</strong> icon → <strong>Try Advanced Adoption</strong> with the endpoints below. Pair adopted cameras with your <strong>Keystone virtual AI Port</strong> for local smart detections, descriptions, faces, and Find Anything search.</p>
+    <p>Enable <strong>Discover Third-Party Cameras</strong> in UniFi Protect → Settings → System → Advanced. Cameras auto-appear via WS-Discovery, or use the <strong>?</strong> icon → <strong>Try Advanced Adoption</strong> with the endpoints below. Pair adopted cameras with your <strong>Keystone virtual AI Port</strong> for local smart detections, descriptions, faces, Smart Audio, and Find Anything search.</p>
+    <p id="keystone-summary" style="font-size: 0.82rem; font-weight: 600;"></p>
     <table class="kv-table">
-      <thead><tr><th>Camera</th><th>ONVIF Address</th><th>RTSP (H.264)</th><th>PTZ</th></tr></thead>
+      <thead><tr><th>Camera</th><th>ONVIF Address</th><th>RTSP Stream</th><th>Keystone AI</th><th>PTZ</th></tr></thead>
       <tbody id="adopt-rows"></tbody>
     </table>
     <p id="adopt-creds" style="font-family: var(--font-mono); font-size: 0.78rem;"></p>
@@ -679,6 +680,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    async function testMotion(cam) {
+      try {
+        const res = await fetch(`/api/events/${encodeURIComponent(cam)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: 'motion', active: true })
+        });
+        toast(res.ok ? `Sent ONVIF motion event for ${cam}` : `Motion trigger failed (${res.status})`);
+      } catch {
+        toast('Motion trigger failed');
+      }
+    }
+
     function fmtBytes(n) {
       if (!n) return '';
       if (n > 1048576) return ` · ${(n / 1048576).toFixed(1)} MB`;
@@ -745,6 +759,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               ${mediaHtml}
               <div class="media-badges">
                 ${statusChip}
+                ${c.keystone && c.keystone.ready ? '<span class="chip protect">✦ AI Ready</span>' : ''}
                 ${c.ptz ? '<span class="chip ptz">PTZ</span>' : `<span class="chip">${safeModel}</span>`}
               </div>
             </div>
@@ -756,6 +771,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 </div>
                 <div style="display:flex; gap:6px; align-items:center;">
                   <button class="btn" style="height:30px; padding:0 9px; font-size:0.72rem; ${c.enabled ? 'border-color:var(--ok); color:var(--ok); background:var(--ok-soft);' : ''}" type="button" data-toggle-cam="${safeName}" data-next-enabled="${c.enabled ? '0' : '1'}">${c.enabled ? 'Protect ON' : 'Protect OFF'}</button>
+                  ${c.enabled ? `<button class="ptz-btn" type="button" title="Send test ONVIF motion event" aria-label="Send test motion event" data-motion-cam="${safeName}">⚡</button>` : ''}
                   <button class="ptz-btn" type="button" title="Reset stream" aria-label="Reset stream" data-reset-cam="${safeName}">↻</button>
                 </div>
               </div>
@@ -798,6 +814,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const toggleBtn = e.target.closest('[data-toggle-cam]');
       if (toggleBtn) {
         toggleProtect(toggleBtn.dataset.toggleCam, toggleBtn.dataset.nextEnabled === '1');
+        return;
+      }
+      const motionBtn = e.target.closest('[data-motion-cam]');
+      if (motionBtn) {
+        testMotion(motionBtn.dataset.motionCam);
       }
     });
 
@@ -806,15 +827,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       state.data = await res.json();
       const cams = state.data.cameras || [];
       const enabledCams = cams.filter(c => c.enabled);
+      const ks = state.data.keystone || {};
+      const slotLimit = ks.ai_port_slot_limit || 10;
       document.getElementById('m-count').textContent = `${cams.length} Camera${cams.length === 1 ? '' : 's'}`;
-      document.getElementById('m-slots').textContent = `${enabledCams.length} / 10 AI Port`;
+      document.getElementById('m-slots').textContent = `${enabledCams.length} / ${slotLimit} AI Port`;
       document.getElementById('m-audio').textContent = state.data.audio_aac ? 'AAC Audio ON' : 'Video Only';
       document.getElementById('m-rtsp').textContent = `RTSP :${state.data.rtsp_port}`;
       document.getElementById('m-wsd').textContent = state.data.ws_discovery ? 'WS-Discovery ON' : 'WS-Discovery OFF';
+      document.getElementById('keystone-summary').textContent = ks.configured
+        ? `Keystone (${ks.url}): ${ks.reachable ? '● Reachable' : '▲ Unreachable'} · AI Port Slots: ${enabledCams.length} / ${slotLimit}`
+        : `Keystone AI Port Slots: ${enabledCams.length} / ${slotLimit} · AAC Smart Audio: ${state.data.audio_aac ? 'Ready' : 'Off'} · ONVIF Events: ${state.data.onvif_events ? 'Enabled' : 'Off'}`;
       document.getElementById('adopt-creds').textContent = `ONVIF Username: ${state.data.onvif_user}  |  Password: ${state.data.onvif_pass_hint}`;
-      document.getElementById('adopt-rows').innerHTML = enabledCams.map(c =>
-        `<tr><td>${esc(c.nickname)}</td><td class="mono">${esc(state.data.host_ip)}:${Number(c.port)}</td><td class="mono">${esc(c.rtsp)}</td><td>${c.ptz ? 'Yes' : '—'}</td></tr>`
-      ).join('');
+      document.getElementById('adopt-rows').innerHTML = enabledCams.map(c => {
+        const kr = c.keystone || {};
+        const aiLabel = kr.ready ? `Ready (${kr.score}/${kr.max_score})` : `Check (${kr.score || 0}/${kr.max_score || 4})`;
+        return `<tr><td>${esc(c.nickname)}</td><td class="mono">${esc(state.data.host_ip)}:${Number(c.port)}</td><td class="mono">${esc(c.rtsp)}</td><td>${esc(aiLabel)}</td><td>${c.ptz ? 'Yes' : '—'}</td></tr>`;
+      }).join('');
       applyCols(state.cols);
       applyMode(state.mode);
     }

@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from events import EventManager
 from pan3 import Motor, MotorError
 from ptz import PtzController
 from registry import CameraRegistry
@@ -45,15 +46,17 @@ ONVIF_PASS = os.getenv("ONVIF_PASS", "wyze1234")
 ONVIF_AUTH_REQUIRED = os.getenv("ONVIF_AUTH_REQUIRED", "false").lower() == "true"
 ONVIF_BASE_PORT = int(os.getenv("ONVIF_BASE_PORT", "8001"))
 WS_DISCOVERY_ENABLED = os.getenv("WS_DISCOVERY", "true").lower() != "false"
+ONVIF_EVENTS_ENABLED = os.getenv("ONVIF_EVENTS", "true").lower() != "false"
 PROTECT_AUDIO_AAC = os.getenv("PROTECT_AUDIO_AAC", "true").lower() != "false"
 PROTECT_SUBSTREAM = os.getenv("PROTECT_SUBSTREAM", "false").lower() == "true"
+KEYSTONE_URL = os.getenv("KEYSTONE_URL", "").rstrip("/")
 TELEMETRY_ENABLED = os.getenv("TELEMETRY", "true").lower() != "false"
 TELEMETRY_URL = os.getenv(
     "TELEMETRY_URL",
     "https://wyze-protect-bridge-telemetry.bigdk3.workers.dev/ping",
 ).strip()
 TELEMETRY_ID_FILE = os.getenv("TELEMETRY_ID_FILE", "/wyze-config/.telemetry_id")
-APP_VERSION = os.getenv("APP_VERSION", "1.4.0")
+APP_VERSION = os.getenv("APP_VERSION", "1.5.0")
 
 CAMERA_ALLOWLIST = {
     c.strip().lower()
@@ -74,8 +77,55 @@ REGISTRY = CameraRegistry(
     base_port=ONVIF_BASE_PORT,
     allowlist=CAMERA_ALLOWLIST,
 )
+EVENTS = EventManager()
+_KEYSTONE_CACHE: dict[str, Any] = {"ts": 0.0, "reachable": False}
 _ACTIVE_LISTENERS: dict[str, ThreadedTCPServer] = {}
 _LISTENER_LOCK = threading.Lock()
+
+
+def check_keystone_status() -> dict[str, Any]:
+    """Return cached Keystone reachability & AI Port slot budget info."""
+    if not KEYSTONE_URL:
+        return {"configured": False, "url": "", "reachable": False, "ai_port_slot_limit": 10}
+    now = time.monotonic()
+    if (now - float(_KEYSTONE_CACHE["ts"])) > 30.0:
+        reachable = False
+        try:
+            with urllib.request.urlopen(KEYSTONE_URL, timeout=2) as r:
+                reachable = r.status < 500
+        except urllib.error.HTTPError as he:
+            reachable = he.code < 500
+        except Exception:
+            reachable = False
+        _KEYSTONE_CACHE["ts"] = now
+        _KEYSTONE_CACHE["reachable"] = reachable
+    return {
+        "configured": True,
+        "url": KEYSTONE_URL,
+        "reachable": bool(_KEYSTONE_CACHE["reachable"]),
+        "ai_port_slot_limit": 10,
+    }
+
+
+def compute_keystone_readiness(cam: dict[str, Any], health: dict[str, Any]) -> dict[str, Any]:
+    """Compute per-camera Keystone AI Port readiness checks."""
+    onvif_enabled = bool(cam.get("enabled", True))
+    audio_aac = bool(PROTECT_AUDIO_AAC)
+    events_on = bool(ONVIF_EVENTS_ENABLED)
+    not_stalled = not bool(health.get("stalled", False))
+    checks = {
+        "onvif_enabled": onvif_enabled,
+        "audio_aac": audio_aac,
+        "events_enabled": events_on,
+        "stream_healthy": not_stalled,
+    }
+    score = sum(1 for v in checks.values() if v)
+    return {
+        "ready": onvif_enabled and audio_aac and not_stalled,
+        "score": score,
+        "max_score": len(checks),
+        "checks": checks,
+    }
 
 
 def get_rtsp_uri(cam_name: str, sub: bool = False) -> str:
@@ -185,7 +235,7 @@ def load_cameras_from_config() -> list[dict[str, Any]]:
             return json.load(f)
 
     # Auto-discover from wyze-bridge /api/cameras
-    for attempt in range(1, 13):
+    for attempt in range(1, 31):
         try:
             with urllib.request.urlopen(f"{WYZE_BRIDGE_URL}/api/cameras", timeout=5) as r:
                 raw_cams = json.loads(r.read().decode("utf-8"))
@@ -217,10 +267,10 @@ def load_cameras_from_config() -> list[dict[str, Any]]:
                 return cams
         except Exception as ex:
             print(
-                f"[discover] Waiting for wyze-bridge at {WYZE_BRIDGE_URL} ({attempt}/12): {ex}",
+                f"[discover] Waiting for wyze-bridge at {WYZE_BRIDGE_URL} ({attempt}/30): {ex}",
                 flush=True,
             )
-            time.sleep(3)
+        time.sleep(3)
     return []
 
 
@@ -393,13 +443,17 @@ def soap_wrap(body_xml: str) -> bytes:
         'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" '
         'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
         'xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" '
+        'xmlns:tev="http://www.onvif.org/ver10/events/wsdl" '
+        'xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2" '
+        'xmlns:wsa="http://www.w3.org/2005/08/addressing" '
+        'xmlns:tns1="http://www.onvif.org/ver10/topics" '
         'xmlns:tt="http://www.onvif.org/ver10/schema">'
         f"<s:Body>{body_xml}</s:Body></s:Envelope>"
     ).encode("utf-8")
 
 
 def build_soap_response(
-    cam: dict[str, Any], action: str, root: ET.Element | None = None
+    cam: dict[str, Any], action: str, root: ET.Element | None = None, req_path: str = ""
 ) -> str:
     """Build ONVIF SOAP body XML for a given camera and action."""
     name = cam["name"]
@@ -533,14 +587,30 @@ def build_soap_response(
             f"<tt:Media><tt:XAddr>{base_url}/onvif/media_service</tt:XAddr>"
             "<tt:StreamingCapabilities><tt:RTPMulticast>false</tt:RTPMulticast><tt:RTP_TCP>true</tt:RTP_TCP>"
             "<tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP></tt:StreamingCapabilities></tt:Media>"
-            f"{ptz_cap}</tds:Capabilities></tds:GetCapabilitiesResponse>"
+            + (
+                f"<tt:Events><tt:XAddr>{base_url}/onvif/event_service</tt:XAddr>"
+                "<tt:WSSubscriptionPolicySupport>false</tt:WSSubscriptionPolicySupport>"
+                "<tt:WSPullPointSupport>true</tt:WSPullPointSupport>"
+                "<tt:WSPausableSubscriptionManagerInterfaceSupport>false</tt:WSPausableSubscriptionManagerInterfaceSupport>"
+                "</tt:Events>"
+                if ONVIF_EVENTS_ENABLED
+                else ""
+            )
+            + f"{ptz_cap}</tds:Capabilities></tds:GetCapabilitiesResponse>"
         )
     if action == "GetServices":
+        events_svc = (
+            f"<tds:Service><tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace>"
+            f"<tds:XAddr>{base_url}/onvif/event_service</tds:XAddr>"
+            f"<tds:Version><tt:Major>2</tt:Major><tt:Minor>4</tt:Minor></tds:Version></tds:Service>"
+            if ONVIF_EVENTS_ENABLED
+            else ""
+        )
         return (
             "<tds:GetServicesResponse>"
             f"<tds:Service><tds:Namespace>http://www.onvif.org/ver10/device/wsdl</tds:Namespace><tds:XAddr>{base_url}/onvif/device_service</tds:XAddr><tds:Version><tt:Major>2</tt:Major><tt:Minor>4</tt:Minor></tds:Version></tds:Service>"
             f"<tds:Service><tds:Namespace>http://www.onvif.org/ver10/media/wsdl</tds:Namespace><tds:XAddr>{base_url}/onvif/media_service</tds:XAddr><tds:Version><tt:Major>2</tt:Major><tt:Minor>4</tt:Minor></tds:Version></tds:Service>"
-            f"{ptz_svc}</tds:GetServicesResponse>"
+            f"{events_svc}{ptz_svc}</tds:GetServicesResponse>"
         )
     if action == "GetNetworkInterfaces":
         return (
@@ -660,6 +730,11 @@ def build_soap_response(
             if action in ("ContinuousMove", "RelativeMove"):
                 field = "Velocity" if action == "ContinuousMove" else "Translation"
                 pt = root.find(f".//{{*}}{field}/{{{TT_NS}}}PanTilt") if root is not None else None
+                zoom = root.find(f".//{{*}}{field}/{{{TT_NS}}}Zoom") if root is not None else None
+                if zoom is not None and axis(zoom.get("x", "0")) and (
+                    pt is None or not (axis(pt.get("x", "0")) or axis(pt.get("y", "0")))
+                ):
+                    return ptz_fault("Optical zoom unavailable on this camera")
                 if pt is None:
                     return ptz_fault("Missing pan/tilt vector")
                 send_wyze_ptz(cam, pt.get("x", "0"), pt.get("y", "0"))
@@ -715,6 +790,75 @@ def build_soap_response(
         if preset_tok:
             PTZ_CTRL.remove_preset(name, preset_tok)
         return "<tptz:RemovePresetResponse/>"
+
+    # ONVIF EventService (PullPoint motion & doorbell triggers)
+    if action == "GetEventProperties" and ONVIF_EVENTS_ENABLED:
+        return (
+            "<tev:GetEventPropertiesResponse>"
+            "<tev:TopicNamespaceLocation>http://www.onvif.org/onvif/ver10/topics/topicns.xml</tev:TopicNamespaceLocation>"
+            "<wsnt:FixedTopicSet>true</wsnt:FixedTopicSet>"
+            "<wstop:TopicSet xmlns:wstop=\"http://docs.oasis-open.org/wsn/t-1\">"
+            "<tns1:RuleEngine><CellMotionDetector><Motion wstop:topic=\"true\">"
+            "<tt:MessageDescription IsProperty=\"true\">"
+            "<tt:Source><tt:SimpleItemDescription Name=\"VideoSourceConfigurationToken\" Type=\"tt:ReferenceToken\"/></tt:Source>"
+            "<tt:Data><tt:SimpleItemDescription Name=\"IsMotion\" Type=\"xs:boolean\"/></tt:Data>"
+            "</tt:MessageDescription></Motion></CellMotionDetector></tns1:RuleEngine>"
+            "<tns1:Device><Trigger><DigitalInput wstop:topic=\"true\">"
+            "<tt:MessageDescription IsProperty=\"true\">"
+            "<tt:Source><tt:SimpleItemDescription Name=\"InputToken\" Type=\"tt:ReferenceToken\"/></tt:Source>"
+            "<tt:Data><tt:SimpleItemDescription Name=\"LogicalState\" Type=\"xs:boolean\"/></tt:Data>"
+            "</tt:MessageDescription></DigitalInput></Trigger></tns1:Device>"
+            "</wstop:TopicSet>"
+            "<wsnt:TopicExpressionDialect>http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet</wsnt:TopicExpressionDialect>"
+            "</tev:GetEventPropertiesResponse>"
+        )
+    if action == "CreatePullPointSubscription" and ONVIF_EVENTS_ENABLED:
+        sub = EVENTS.create_subscription(name)
+        sub_addr = f"{base_url}/onvif/pullpoint/{sub.sub_id}"
+        return (
+            "<tev:CreatePullPointSubscriptionResponse>"
+            f"<tev:SubscriptionReference><wsa:Address>{sub_addr}</wsa:Address></tev:SubscriptionReference>"
+            f"<wsnt:CurrentTime>{EVENTS.iso_utc(0)}</wsnt:CurrentTime>"
+            f"<wsnt:TerminationTime>{EVENTS.iso_utc(EVENTS.sub_ttl)}</wsnt:TerminationTime>"
+            "</tev:CreatePullPointSubscriptionResponse>"
+        )
+    if action in ("PullMessages", "Renew", "Unsubscribe", "SetSynchronizationPoint") and ONVIF_EVENTS_ENABLED:
+        sub_id = req_path.rsplit("/", 1)[-1] if "/pullpoint/" in req_path else ""
+        if action == "PullMessages":
+            timeout_s = 2.0
+            msg_limit = 10
+            if root is not None:
+                raw_to = root.findtext(".//{http://www.onvif.org/ver10/events/wsdl}Timeout") or ""
+                if raw_to.startswith("PT") and raw_to.endswith("S"):
+                    try:
+                        timeout_s = float(raw_to[2:-1])
+                    except ValueError:
+                        pass
+                raw_lim = root.findtext(".//{http://www.onvif.org/ver10/events/wsdl}MessageLimit") or ""
+                if raw_lim.isdigit():
+                    msg_limit = int(raw_lim)
+            evts = EVENTS.pull_messages(sub_id, timeout=timeout_s, message_limit=msg_limit)
+            notif_xml = "".join(EVENTS.format_notification_xml(e) for e in evts)
+            return (
+                "<tev:PullMessagesResponse>"
+                f"<tev:CurrentTime>{EVENTS.iso_utc(0)}</tev:CurrentTime>"
+                f"<tev:TerminationTime>{EVENTS.iso_utc(EVENTS.sub_ttl)}</tev:TerminationTime>"
+                f"{notif_xml}</tev:PullMessagesResponse>"
+            )
+        if action == "Renew":
+            EVENTS.renew_subscription(sub_id)
+            return (
+                "<wsnt:RenewResponse>"
+                f"<wsnt:TerminationTime>{EVENTS.iso_utc(EVENTS.sub_ttl)}</wsnt:TerminationTime>"
+                f"<wsnt:CurrentTime>{EVENTS.iso_utc(0)}</wsnt:CurrentTime>"
+                "</wsnt:RenewResponse>"
+            )
+        if action == "Unsubscribe":
+            EVENTS.unsubscribe(sub_id)
+            return "<wsnt:UnsubscribeResponse/>"
+        if action == "SetSynchronizationPoint":
+            EVENTS.set_sync_point(sub_id)
+            return "<tev:SetSynchronizationPointResponse/>"
 
     return f"<tds:{action or 'Unknown'}Response/>"
 
@@ -786,7 +930,7 @@ def make_handler(cam: dict[str, Any]):
             if action in ("ContinuousMove", "RelativeMove", "AbsoluteMove", "GotoPreset", "SetPreset", "RemovePreset", "Stop", "GotoHomePosition", "GetStatus") and not motor_access(cam, self.client_address[0]):
                 self.send_error(403, "PTZ access denied")
                 return
-            response = build_soap_response(cam, action, root)
+            response = build_soap_response(cam, action, root, req_path=self.path)
             out = soap_wrap(response)
             self.send_response(500 if response.startswith("<s:Fault>") else 200)
             self.send_header("Content-Type", "application/soap+xml; charset=utf-8")
@@ -971,8 +1115,10 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                         "rtsp_port": RTSP_PORT,
                         "go2rtc_port": go2rtc_port,
                         "ws_discovery": WS_DISCOVERY_ENABLED,
+                        "onvif_events": ONVIF_EVENTS_ENABLED,
                         "audio_aac": PROTECT_AUDIO_AAC,
                         "substream": PROTECT_SUBSTREAM,
+                        "keystone": check_keystone_status(),
                         "onvif_user": ONVIF_USER,
                         "onvif_pass_hint": "(set via ONVIF_PASS env var)",
                         "cameras": [
@@ -988,7 +1134,9 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                                 "ptz": bool(c.get("ptz", False)),
                                 "enabled": bool(c.get("enabled", True)),
                                 "presets": PTZ_CTRL.get_presets(c["name"]) if c.get("ptz") else [],
-                                "health": get_combined_health(c["name"]),
+                                "health": (h := get_combined_health(c["name"])),
+                                "events": EVENTS.get_camera_event_status(c["name"]),
+                                "keystone": compute_keystone_readiness(c, h),
                                 "rtsp": get_rtsp_uri(c["name"]),
                             }
                             for c in cur_cams
@@ -1118,6 +1266,38 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                 self.wfile.write(body)
                 return
 
+            if path.startswith("/api/events/"):
+                if not verify_wsse_or_basic(self.headers, None, ONVIF_USER, ONVIF_PASS):
+                    self.send_error(401, "Unauthorized")
+                    return
+                cam_name = path.removeprefix("/api/events/").strip("/")
+                if not _find_cam(cam_name):
+                    self.send_error(404, "Unknown camera")
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > MAX_BODY_BYTES:
+                    self.send_error(413, "Payload Too Large")
+                    return
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    req_data = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    self.send_error(400, "Invalid JSON")
+                    return
+                res = EVENTS.trigger_event(
+                    cam_name=cam_name,
+                    kind=str(req_data.get("kind", "motion")),
+                    active=bool(req_data.get("active", True)),
+                    auto_clear=bool(req_data.get("auto_clear", True)),
+                )
+                body = json.dumps(res).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             self.send_error(404, "Not found")
 
     return DashboardHandler
@@ -1202,19 +1382,20 @@ def main() -> None:
         if not REGISTRY.allowlist:
             REGISTRY.allowlist = {c["name"].lower() for c in static_cams if c.get("name")}
 
-    for attempt in range(1, 13):
+    for attempt in range(1, 31):
         try:
             REGISTRY.sync_from_wyze_bridge(WYZE_BRIDGE_URL)
-            break
+            if REGISTRY.all_cameras():
+                break
         except Exception as ex:
             if static_cams:
                 print(f"[sync] wyze-bridge not ready yet ({ex}); continuing with static cameras", flush=True)
                 break
             print(
-                f"[discover] Waiting for wyze-bridge at {WYZE_BRIDGE_URL} ({attempt}/12): {ex}",
+                f"[discover] Waiting for wyze-bridge at {WYZE_BRIDGE_URL} ({attempt}/30): {ex}",
                 flush=True,
             )
-            time.sleep(3)
+        time.sleep(3)
 
     all_cams = REGISTRY.all_cameras()
     if not all_cams:

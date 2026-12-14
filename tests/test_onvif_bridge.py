@@ -263,5 +263,58 @@ class TestCameraRegistry(unittest.TestCase):
             self.assertFalse(reg2.get("front_door")["enabled"])
 
 
+class TestEventsAndKeystone(unittest.TestCase):
+    def test_onvif_pullpoint_subscription_and_motion_notification(self):
+        from events import EventManager
+
+        mgr = EventManager(hold_seconds=0.0)
+        with patch.object(server, "EVENTS", mgr), patch.object(
+            server, "HOST_IP", "192.168.1.50"
+        ):
+            caps = server.build_soap_response(SAMPLE_CAM, "GetCapabilities")
+            self.assertIn("/onvif/event_service", caps)
+
+            sub_xml = server.build_soap_response(SAMPLE_CAM, "CreatePullPointSubscription")
+            sub_doc = ET.fromstring(server.soap_wrap(sub_xml))
+            addr = sub_doc.findtext(".//{http://www.w3.org/2005/08/addressing}Address")
+            self.assertIsNotNone(addr)
+            self.assertIn("/onvif/pullpoint/sub-", addr)
+            sub_path = "/" + addr.split("/", 3)[-1]
+
+            # Initial sync event (IsMotion=false)
+            pull1 = server.build_soap_response(SAMPLE_CAM, "PullMessages", req_path=sub_path)
+            self.assertIn('Name="IsMotion" Value="false"', pull1)
+
+            # Trigger motion + doorbell and verify PullMessages returns both
+            res_m = mgr.trigger_event("dayroom_cam", kind="motion", active=True, auto_clear=False)
+            res_d = mgr.trigger_event("dayroom_cam", kind="doorbell", active=True, auto_clear=False)
+            self.assertEqual(res_m["subscribers"], 1)
+            self.assertEqual(res_d["kind"], "doorbell")
+
+            pull2 = server.build_soap_response(SAMPLE_CAM, "PullMessages", req_path=sub_path)
+            self.assertIn("tns1:RuleEngine/CellMotionDetector/Motion", pull2)
+            self.assertIn('Name="IsMotion" Value="true"', pull2)
+            self.assertIn("tns1:Device/Trigger/DigitalInput", pull2)
+            self.assertIn('Name="LogicalState" Value="true"', pull2)
+
+            unsub = server.build_soap_response(SAMPLE_CAM, "Unsubscribe", req_path=sub_path)
+            self.assertIn("UnsubscribeResponse", unsub)
+
+    def test_keystone_readiness_scoring(self):
+        with patch.object(server, "PROTECT_AUDIO_AAC", True), patch.object(
+            server, "ONVIF_EVENTS_ENABLED", True
+        ):
+            r_ok = server.compute_keystone_readiness(
+                {"name": "dayroom_cam", "enabled": True}, {"stalled": False}
+            )
+            self.assertTrue(r_ok["ready"])
+            self.assertEqual(r_ok["score"], 4)
+
+            r_off = server.compute_keystone_readiness(
+                {"name": "dayroom_cam", "enabled": False}, {"stalled": False}
+            )
+            self.assertFalse(r_off["ready"])
+
+
 if __name__ == "__main__":
     unittest.main()

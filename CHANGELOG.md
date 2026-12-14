@@ -5,6 +5,17 @@ All notable changes to **Wyze Protect Bridge** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-14
+
+### Added
+- **ONVIF PullPoint EventService for Motion & Doorbell Triggers (`onvif-bridge/events.py`):**
+  - Advertises `http://www.onvif.org/ver10/events/wsdl` in `GetCapabilities` and `GetServices`, implementing `GetEventProperties`, `CreatePullPointSubscription`, `PullMessages`, `Renew`, `Unsubscribe`, and `SetSynchronizationPoint`.
+  - Emits standard `tns1:RuleEngine/CellMotionDetector/Motion` (`IsMotion`) and `tns1:Device/Trigger/DigitalInput` (`LogicalState` for doorbells) notifications with automatic hold/clear timers.
+  - Added `POST /api/events/<cam>` webhook endpoint (`{"kind": "motion"|"doorbell", "active": true}`) so Home Assistant, Wyze automations, or the Dashboard's new **⚡ Test Motion** button can trigger native UniFi Protect events.
+- **Keystone AI Port Readiness & Live Status Panel (`onvif-bridge/server.py`, `onvif-bridge/ui.py`):**
+  - Added optional `KEYSTONE_URL` environment variable with cached non-blocking reachability checks.
+  - Computes per-camera **Keystone AI Readiness** (`✦ AI Ready` badge on cards + `Ready (4/4)` checklist in the Protect & Keystone Setup modal).
+
 ## [1.4.0] - 2026-12-14
 
 ### Added

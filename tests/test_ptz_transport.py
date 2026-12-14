@@ -129,3 +129,12 @@ class TransportTest(unittest.TestCase):
         self.request.assert_called_once_with("/dayroom_cam/ptz", {
             "action": "goto", "horizontal": 0, "vertical": 0,
         })
+
+    def test_zoom_only_request_does_not_command_the_motor(self):
+        root = ET.fromstring(
+            f'<ContinuousMove xmlns:tt="{server.TT_NS}"><Velocity>'
+            '<tt:PanTilt x="0" y="0"/><tt:Zoom x="0.75"/></Velocity></ContinuousMove>'
+        )
+        reply = server.build_soap_response(SAMPLE_CAM, "ContinuousMove", root)
+        self.assertIn("Optical zoom unavailable", reply)
+        self.request.assert_not_called()
