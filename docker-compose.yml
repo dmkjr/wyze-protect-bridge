@@ -46,6 +46,7 @@ services:
       - PROTECT_AUDIO_AAC=${PROTECT_AUDIO_AAC:-true}
       - PROTECT_SUBSTREAM=${PROTECT_SUBSTREAM:-false}
       - KEYSTONE_URL=${KEYSTONE_URL:-}
+      - EXTERNAL_CAMERAS=${EXTERNAL_CAMERAS:-}
       - TELEMETRY=${TELEMETRY:-true}
     volumes:
       - ./config:/wyze-config

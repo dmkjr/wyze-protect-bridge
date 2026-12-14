@@ -184,6 +184,17 @@ class StreamWatchdog:
 
         return to_reset
 
+    def ensure_external_streams(
+        self, ext_cams: list[dict[str, Any]], existing_streams: dict[str, Any] | None = None
+    ) -> None:
+        """Register external RTSP/go2rtc camera sources in go2rtc when `src` is provided."""
+        existing = existing_streams or {}
+        for cam in ext_cams:
+            name = str(cam.get("name") or "").strip()
+            src = str(cam.get("src") or "").strip()
+            if name and src and name not in existing:
+                self._put_stream(name, src)
+
     def ensure_protect_streams(self, cam_names: list[str], existing_streams: dict[str, Any] | None = None) -> None:
         """Ensure <cam>_protect (H264 copy + AAC audio) and optional <cam>_sub exist in go2rtc."""
         existing = existing_streams or {}

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
 import urllib.request
-from typing import Any, Callable
+from typing import Any
 
 PTZ_MODELS = {"WYZECP1_JEF", "HL_PAN2", "HL_PAN3", "HL_PAN4", "HL_PANP", "ME_WCO3"}
 MODEL_RESOLUTIONS = {
@@ -76,6 +77,48 @@ class CameraRegistry:
             if changed:
                 self._save()
             return list(self._cameras.values())
+
+    @staticmethod
+    def synthetic_mac(cam_name: str) -> str:
+        """Generate a deterministic locally-administered unicast MAC from cam_name."""
+        digest = hashlib.sha1(f"wpb-ext:{cam_name}".encode("utf-8")).digest()
+        first = (digest[0] | 0x02) & 0xFE
+        return f"{first:02X}" + "".join(f"{b:02X}" for b in digest[1:6])
+
+    def register_external(self, ext_cams: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Register arbitrary go2rtc/RTSP cameras so they appear in ONVIF & Dashboard."""
+        added: list[dict[str, Any]] = []
+        changed = False
+        with self._lock:
+            for c in ext_cams:
+                name = str(c.get("name") or "").strip()
+                if not name:
+                    continue
+                mac = str(c.get("mac") or self.synthetic_mac(name)).replace(":", "").replace("-", "").upper()
+                if mac not in self._persisted:
+                    port = int(c["port"]) if c.get("port") else self._next_free_port()
+                    self._persisted[mac] = {"port": port, "enabled": bool(c.get("enabled", True))}
+                    changed = True
+                rec = self._persisted[mac]
+                entry = {
+                    "name": name,
+                    "nickname": str(c.get("nickname") or name),
+                    "mac": mac,
+                    "model": str(c.get("model") or "GENERIC_RTSP"),
+                    "fw": str(c.get("fw") or "1.0.0"),
+                    "port": int(rec["port"]),
+                    "width": int(c.get("width") or 1920),
+                    "height": int(c.get("height") or 1080),
+                    "ptz": bool(c.get("ptz", False)),
+                    "enabled": bool(rec.get("enabled", True)),
+                    "external": True,
+                    "src": str(c.get("src") or "").strip(),
+                }
+                self._cameras[name] = entry
+                added.append(dict(entry))
+            if changed:
+                self._save()
+        return added
 
     def sync_from_list(self, raw_cams: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Merge cameras from wyze-bridge /api/cameras; returns newly enabled cameras."""

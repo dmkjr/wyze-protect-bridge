@@ -56,7 +56,7 @@ TELEMETRY_URL = os.getenv(
     "https://wyze-protect-bridge-telemetry.bigdk3.workers.dev/ping",
 ).strip()
 TELEMETRY_ID_FILE = os.getenv("TELEMETRY_ID_FILE", "/wyze-config/.telemetry_id")
-APP_VERSION = os.getenv("APP_VERSION", "1.5.0")
+APP_VERSION = os.getenv("APP_VERSION", "1.6.0")
 
 CAMERA_ALLOWLIST = {
     c.strip().lower()
@@ -1382,14 +1382,26 @@ def main() -> None:
         if not REGISTRY.allowlist:
             REGISTRY.allowlist = {c["name"].lower() for c in static_cams if c.get("name")}
 
+    ext_env = os.getenv("EXTERNAL_CAMERAS", "").strip()
+    ext_file = os.getenv("EXTERNAL_CAMERAS_FILE", "/config/external_cameras.json")
+    ext_cams: list[dict[str, Any]] = []
+    if ext_env:
+        ext_cams = json.loads(ext_env)
+    elif os.path.isfile(ext_file):
+        with open(ext_file, "r", encoding="utf-8") as f:
+            ext_cams = json.load(f)
+    if ext_cams:
+        REGISTRY.register_external(ext_cams)
+        WATCHDOG.ensure_external_streams(ext_cams)
+
     for attempt in range(1, 31):
         try:
             REGISTRY.sync_from_wyze_bridge(WYZE_BRIDGE_URL)
             if REGISTRY.all_cameras():
                 break
         except Exception as ex:
-            if static_cams:
-                print(f"[sync] wyze-bridge not ready yet ({ex}); continuing with static cameras", flush=True)
+            if static_cams or ext_cams:
+                print(f"[sync] wyze-bridge not ready yet ({ex}); continuing with configured cameras", flush=True)
                 break
             print(
                 f"[discover] Waiting for wyze-bridge at {WYZE_BRIDGE_URL} ({attempt}/30): {ex}",

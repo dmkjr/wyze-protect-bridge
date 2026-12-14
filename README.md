@@ -118,7 +118,13 @@ See [PTZ setup](docs/unifi-protect-keystone.md#4-using-ptz-controls) for control
 | `PROTECT_AUDIO_AAC` | `true` | Auto-register H.264-copy + AAC audio streams (`<cam>_protect`) in `go2rtc` for UniFi Protect live audio & Keystone Smart Audio detections |
 | `PROTECT_SUBSTREAM` | `false` | Set `true` to advertise a second `640×360` ONVIF substream profile (`Profile_<cam>_sub`) for Protect multi-view grids |
 | `KEYSTONE_URL` | *(empty)* | Optional URL of your Keystone instance (e.g. `http://192.168.1.55:8000`) to display live Keystone reachability in the Dashboard |
+| `EXTERNAL_CAMERAS` | *(empty)* | Optional JSON array of non-Wyze RTSP/`go2rtc` cameras (Reolink, Ring, Amcrest, ESP32-CAM) to expose through the same ONVIF + WS-Discovery bridge |
 | `TELEMETRY` | `true` | Set `false` to opt out of anonymous install & camera-count telemetry |
+
+## Platform Installers (Home Assistant OS & Unraid)
+
+- **Home Assistant OS Add-on:** Add `https://github.com/dmkjr/wyze-protect-bridge` in **Settings → Add-ons → Add-on Store → ⋮ → Repositories** and install **Wyze Protect Bridge** (uses `host_network: true`, `RTSP_PORT=8555`, and `DASHBOARD_PORT=8088` to avoid colliding with HA's built-in `go2rtc`).
+- **Unraid:** Import [`unraid/wyze-protect-bridge.xml`](unraid/wyze-protect-bridge.xml) into your Unraid Docker templates.
 
 ## Privacy & Anonymous Telemetry
 

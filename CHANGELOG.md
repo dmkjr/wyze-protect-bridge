@@ -5,6 +5,17 @@ All notable changes to **Wyze Protect Bridge** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-14
+
+### Added
+- **Generic `go2rtc` / RTSP Passthrough Mode (`EXTERNAL_CAMERAS`):**
+  - Expose any non-Wyze camera (Reolink, Ring-MQTT, Amcrest, ESP32-CAM, or arbitrary RTSP URL) to UniFi Protect & Keystone through the same ONVIF + WS-Discovery + AAC bridge with deterministic synthetic MACs and persisted ONVIF ports (`onvif-bridge/registry.py`, `onvif-bridge/watchdog.py`).
+- **Home Assistant OS Add-on & Unraid Community Applications Template:**
+  - Added `repository.json` + `home_assistant/` (`config.yaml`, `DOCS.md`) pre-configured for `host_network: true`, `RTSP_PORT=8555`, and `DASHBOARD_PORT=8088`.
+  - Added `unraid/wyze-protect-bridge.xml` for one-click Unraid Docker setup.
+- **Engineering Hygiene, CI Linting & Live Integration Tests:**
+  - Added `AGENTS.md`, `CONTRIBUTING.md`, `.github/dependabot.yml`, `ruff` lint checking in `.github/workflows/ci.yml`, and live `ThreadedTCPServer` HTTP/SOAP integration tests in `tests/test_onvif_bridge.py`.
+
 ## [1.5.0] - 2026-12-14
 
 ### Added

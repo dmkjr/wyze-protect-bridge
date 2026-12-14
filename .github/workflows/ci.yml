@@ -18,6 +18,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: Lint with ruff
+        run: |
+          python -m pip install --quiet ruff
+          ruff check --select E9,F63,F7,F82 onvif-bridge/ tests/
       - name: Check Python syntax
         run: python -m compileall -f -q onvif-bridge/ tests/
       - name: Run unit tests

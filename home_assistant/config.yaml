@@ -1,0 +1,47 @@
+name: Wyze Protect Bridge
+version: "1.6.0"
+slug: wyze_protect_bridge
+description: ONVIF + PTZ + WS-Discovery + Motion Event bridge for Wyze & go2rtc cameras into UniFi Protect and Keystone AI
+url: https://github.com/dmkjr/wyze-protect-bridge
+arch:
+  - amd64
+  - aarch64
+startup: services
+boot: auto
+host_network: true
+webui: "http://[HOST]:[PORT:8088]"
+image: ghcr.io/dmkjr/wyze-protect-bridge
+options:
+  host_ip: "192.168.1.50"
+  rtsp_port: 8555
+  dashboard_port: 8088
+  go2rtc_url: "http://127.0.0.1:1984"
+  wyze_bridge_url: "http://127.0.0.1:5000"
+  onvif_base_port: 8001
+  onvif_include_cameras: ""
+  onvif_user: "wyze"
+  onvif_pass: "wyze1234"
+  onvif_auth_required: false
+  ws_discovery: true
+  onvif_events: true
+  protect_audio_aac: true
+  protect_substream: false
+  keystone_url: ""
+  telemetry: true
+schema:
+  host_ip: str
+  rtsp_port: int
+  dashboard_port: int
+  go2rtc_url: str
+  wyze_bridge_url: str
+  onvif_base_port: int
+  onvif_include_cameras: str?
+  onvif_user: str
+  onvif_pass: password
+  onvif_auth_required: bool
+  ws_discovery: bool
+  onvif_events: bool
+  protect_audio_aac: bool
+  protect_substream: bool
+  keystone_url: str?
+  telemetry: bool

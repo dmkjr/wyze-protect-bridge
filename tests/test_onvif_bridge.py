@@ -316,5 +316,82 @@ class TestEventsAndKeystone(unittest.TestCase):
             self.assertFalse(r_off["ready"])
 
 
+class TestExternalCamerasAndLiveHttp(unittest.TestCase):
+    def test_external_camera_passthrough_and_synthetic_mac(self):
+        import tempfile
+
+        from registry import CameraRegistry
+        from watchdog import StreamWatchdog
+
+        with tempfile.TemporaryDirectory() as td:
+            reg = CameraRegistry(registry_file=f"{td}/reg.json", base_port=8001)
+            added = reg.register_external(
+                [
+                    {
+                        "name": "front_reolink",
+                        "nickname": "Front Reolink",
+                        "src": "rtsp://192.168.1.90:554/stream1",
+                        "width": 2560,
+                        "height": 1440,
+                    }
+                ]
+            )
+            self.assertEqual(len(added), 1)
+            self.assertEqual(len(added[0]["mac"]), 12)
+            self.assertEqual(added[0]["port"], 8001)
+            # Synthetic MAC must be deterministic
+            self.assertEqual(added[0]["mac"], CameraRegistry.synthetic_mac("front_reolink"))
+
+            wd = StreamWatchdog("http://127.0.0.1:1984")
+            pushed = []
+            with patch.object(wd, "_put_stream", side_effect=lambda n, s: pushed.append((n, s))):
+                wd.ensure_external_streams(added, existing_streams={})
+            self.assertEqual(pushed, [("front_reolink", "rtsp://192.168.1.90:554/stream1")])
+
+    def test_live_http_dashboard_and_onvif_endpoints(self):
+        import json
+        import threading
+        import urllib.request
+
+        dash = server.ThreadedTCPServer(("127.0.0.1", 0), server.make_dashboard_handler([SAMPLE_CAM]))
+        dash_port = dash.server_address[1]
+        t_dash = threading.Thread(target=dash.serve_forever, daemon=True)
+        t_dash.start()
+
+        onvif = server.ThreadedTCPServer(("127.0.0.1", 0), server.make_handler(SAMPLE_CAM))
+        onvif_port = onvif.server_address[1]
+        t_onvif = threading.Thread(target=onvif.serve_forever, daemon=True)
+        t_onvif.start()
+
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/health", timeout=3) as r:
+                self.assertEqual(json.loads(r.read().decode())["status"], "ok")
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{dash_port}/api/status", timeout=3) as r:
+                status = json.loads(r.read().decode())
+                self.assertEqual(status["status"], "ok")
+                self.assertTrue(any(c["name"] == "dayroom_cam" for c in status["cameras"]))
+
+            soap_req = (
+                b'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
+                b'<s:Body><tds:GetDeviceInformation xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/>'
+                b"</s:Body></s:Envelope>"
+            )
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{onvif_port}/onvif/device_service",
+                data=soap_req,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3) as r:
+                body = r.read().decode()
+                self.assertIn("<tds:Manufacturer>Wyze</tds:Manufacturer>", body)
+                self.assertIn("AA11BB22CC33", body)
+        finally:
+            dash.shutdown()
+            dash.server_close()
+            onvif.shutdown()
+            onvif.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
