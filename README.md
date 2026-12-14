@@ -88,11 +88,13 @@ Full step-by-step instructions are in [docs/unifi-protect-keystone.md](docs/unif
 |---|---|---|---|---|
 | Wyze Cam V4 (2K) | `HL_CAM4` | WebRTC + AWS TURN | Yes | — |
 | Wyze Cam V3 | `WYZE_CAKP2JFUS` | WebRTC + AWS TURN | Yes | — |
-| Wyze Cam Pan V3 | `HL_PAN3` | WebRTC + AWS TURN | Yes | ONVIF PTZ |
+| Wyze Cam Pan V3 | `HL_PAN3` | WebRTC + AWS TURN | Yes | Requires separate TUTK control |
 | Wyze Cam V2 | `WYZEC1-JZ` | LAN TUTK | LAN only | — |
-| Wyze Cam Pan V2 | `HL_PAN2` | LAN TUTK | LAN only | ONVIF PTZ |
+| Wyze Cam Pan V2 | `HL_PAN2` | LAN TUTK | LAN only | Requires compatible TUTK control |
 | Wyze Cam V3 Pro | `HL_CAM3P` | LAN TUTK / WebRTC | Via WebRTC | — |
 | Wyze Doorbell V2 | `HL_DB2` | LAN TUTK / WebRTC | Via WebRTC | — |
+
+See [PTZ setup](docs/unifi-protect-keystone.md#4-using-ptz-controls) for control requirements.
 
 ## Configuration Reference
 

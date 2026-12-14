@@ -6,8 +6,10 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.client
 import http.server
 import json
+import math
 import os
 import socket
 import socketserver
@@ -15,6 +17,7 @@ import struct
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
@@ -30,7 +33,7 @@ DASHBOARD_PORT = int(os.getenv("DASHBOARD_PORT", "8080"))
 GO2RTC_URL = os.getenv("GO2RTC_URL", "http://127.0.0.1:1984").rstrip("/")
 WYZE_BRIDGE_URL = os.getenv("WYZE_BRIDGE_URL", "http://127.0.0.1:5000").rstrip("/")
 GO2RTC_YAML = os.getenv("GO2RTC_YAML", "/wyze-config/go2rtc.yaml")
-STATE_JSON = os.getenv("STATE_JSON", "/wyze-config/wyze-bridge.state.json")
+PTZ_URL = os.getenv("PTZ_BRIDGE_URL", "").rstrip("/") or WYZE_BRIDGE_URL
 ONVIF_USER = os.getenv("ONVIF_USER", "wyze")
 ONVIF_PASS = os.getenv("ONVIF_PASS", "wyze1234")
 ONVIF_AUTH_REQUIRED = os.getenv("ONVIF_AUTH_REQUIRED", "false").lower() == "true"
@@ -198,55 +201,104 @@ def ensure_go2rtc_rtsp_port() -> None:
         time.sleep(15)
 
 
-def send_wyze_ptz(
-    mac: str, model: str, pan: float, tilt: float, home: bool = False
-) -> dict[str, Any]:
-    """Forward ONVIF PTZ commands to Wyze Cloud API using active state.json credentials."""
-    try:
-        with open(STATE_JSON, "r", encoding="utf-8") as f:
-            state = json.load(f)
-        auth = state.get("auth") or {}
-        token = auth.get("access_token")
-        phone_id = auth.get("phone_id") or "wyze-protect-bridge"
-        if not token:
-            return {"ok": False, "error": "no access_token in state.json"}
+class PTZError(Exception):
+    """Safe to return to clients. Never forward upstream response bodies."""
 
-        action_key = "reset_rotation" if home else "ptz_move"
-        params = {} if home else {"pan": round(pan, 2), "tilt": round(tilt, 2)}
-        payload = {
-            "phone_id": phone_id,
-            "app_name": "com.hualai",
-            "app_version": "3.26.0.19",
-            "app_ver": "com.hualai___3.26.0.19",
-            "sc": "a626948714654991afd3c0dbd7cdb901",
-            "sv": "c86fa16fc99d4d6580f82ef3b942e586",
-            "ts": int(time.time() * 1000),
-            "access_token": token,
-            "provider_key": model,
-            "instance_id": mac,
-            "action_key": action_key,
-            "action_params": params,
-            "custom_string": "",
+
+def ptz_request(path: str, command: dict | None = None):
+    data = json.dumps(command).encode() if command else None
+    req = urllib.request.Request(
+        PTZ_URL + "/api/cameras" + path, data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return json.loads(resp.read(256 * 1024))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 501:
+            raise PTZError("PTZ unavailable on this transport. Check TUTK support.") from exc
+        raise PTZError(f"PTZ upstream HTTP {exc.code}") from exc
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise PTZError("PTZ bridge unavailable or invalid response") from exc
+
+
+def ptz_path(cam: dict) -> str:
+    name = cam["name"]
+    if not name or name in (".", ".."):
+        raise PTZError("Invalid camera")
+    if PTZ_URL != WYZE_BRIDGE_URL:
+        # Separate control and video inventories can reuse the same nickname.
+        inventory = ptz_request("")
+        if not isinstance(inventory, list):
+            raise PTZError("Invalid control inventory")
+        matches = [c for c in inventory if isinstance(c, dict) and c.get("name") == name]
+        if len(matches) != 1 or not matches[0].get("mac") or (
+            format_mac(str(matches[0]["mac"])) != format_mac(cam["mac"])
+        ):
+            raise PTZError("Control camera identity mismatch")
+    return "/" + urllib.parse.quote(name, safe="") + "/ptz"
+
+
+def ptz_call(path: str, name: str, command: dict | None = None) -> dict:
+    reply = ptz_request(path, command)
+    if not isinstance(reply, dict) or reply.get("status") != "ok" or reply.get("camera") != name:
+        raise PTZError("PTZ command was not acknowledged")
+    return reply
+
+
+def position(path: str, name: str) -> tuple[int, int]:
+    pos = ptz_call(path, name).get("position")
+    if isinstance(pos, dict):
+        h, v = pos.get("horizontal"), pos.get("vertical")
+        if type(h) is int and type(v) is int and 0 <= h <= 359 and 0 <= v <= 180:
+            return h, v
+    raise PTZError("Invalid camera position")
+
+
+def axis(value) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise PTZError("Invalid PTZ vector") from exc
+    if not math.isfinite(number) or abs(number) > 1:
+        raise PTZError("Invalid PTZ vector")
+    return number
+
+
+def send_wyze_ptz(cam: dict, pan, tilt, home: bool = False) -> None:
+    lock = cam.setdefault("_ptz_lock", threading.Lock())
+    stopping = not home and not axis(pan) and not axis(tilt)
+    if not lock.acquire(timeout=7 if stopping else 0):
+        raise PTZError("PTZ busy")
+    try:
+        _move(cam, pan, tilt, home)
+    finally:
+        lock.release()
+
+
+def _move(cam: dict, pan, tilt, home: bool) -> None:
+    x, y = axis(pan), axis(tilt)
+    path = ptz_path(cam)
+    if home:
+        command = {"action": "home"}
+    elif not (x or y):
+        command = {"action": "move", "direction": "stop"}
+    else:
+        # Bound each joystick sample so a lost Stop cannot run to the travel limit.
+        h, v = position(path, cam["name"])
+        command = {
+            "action": "goto",
+            "horizontal": max(0, min(359, h - round(15 * x))),
+            "vertical": max(0, min(180, v - round(15 * y))),
         }
-        req = urllib.request.Request(
-            "https://api.wyzecam.com/app/v2/auto/run_action",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "wyze_ios_3.26.0.19",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
-            print(
-                f"[ptz] {mac} {action_key} {params} -> {resp.status} {body[:160]}",
-                flush=True,
-            )
-            return {"ok": resp.status == 200, "response": body}
-    except Exception as ex:
-        print(f"[ptz] error for {mac}: {ex}", flush=True)
-        return {"ok": False, "error": str(ex)}
+    ptz_call(path, cam["name"], command)
+
+
+def ptz_fault(reason: str) -> str:
+    return (
+        "<s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code>"
+        f'<s:Reason><s:Text xml:lang="en">{xml_escape(reason)}</s:Text></s:Reason></s:Fault>'
+    )
 
 
 def soap_wrap(body_xml: str) -> bytes:
@@ -430,37 +482,37 @@ def build_soap_response(
             "<tt:ContinuousPanTiltVelocitySpace><tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace</tt:URI>"
             "<tt:XRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:XRange>"
             "<tt:YRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:YRange></tt:ContinuousPanTiltVelocitySpace>"
-            "</tt:SupportedPTZSpaces><tt:MaximumNumberOfPresets>4</tt:MaximumNumberOfPresets>"
+            "</tt:SupportedPTZSpaces><tt:MaximumNumberOfPresets>0</tt:MaximumNumberOfPresets>"
             f"<tt:HomeSupported>true</tt:HomeSupported></tptz:PTZNode></tptz:{action}Response>"
         )
     if action in ("GetConfigurations", "GetConfiguration") and ptz:
         return f"<tptz:{action}Response>{ptz_cfg}</tptz:{action}Response>"
-    if action == "GetStatus" and ptz:
-        return (
-            "<tptz:GetStatusResponse><tptz:PTZStatus>"
-            '<tt:Position><tt:PanTilt x="0.0" y="0.0"/></tt:Position>'
-            "<tt:MoveStatus><tt:PanTilt>IDLE</tt:PanTilt></tt:MoveStatus>"
-            f"<tt:UtcTime>{now.strftime('%Y-%m-%dT%H:%M:%SZ')}</tt:UtcTime>"
-            "</tptz:PTZStatus></tptz:GetStatusResponse>"
-        )
-    if action in ("ContinuousMove", "RelativeMove") and ptz:
-        pan, tilt = 0.0, 0.0
-        if root is not None:
-            pt = root.find(f".//{{{TT_NS}}}PanTilt")
-            if pt is not None:
-                pan = float(pt.attrib.get("x", "0"))
-                tilt = float(pt.attrib.get("y", "0"))
-        threading.Thread(
-            target=send_wyze_ptz, args=(mac, model, pan, tilt, False), daemon=True
-        ).start()
-        return f"<tptz:{action}Response/>"
-    if action == "GotoHomePosition" and ptz:
-        threading.Thread(
-            target=send_wyze_ptz, args=(mac, model, 0.0, 0.0, True), daemon=True
-        ).start()
-        return "<tptz:GotoHomePositionResponse/>"
-    if action == "Stop" and ptz:
-        return "<tptz:StopResponse/>"
+    if action in ("GetStatus", "ContinuousMove", "RelativeMove", "Stop", "GotoHomePosition"):
+        if not ptz:
+            return ptz_fault("PTZ unavailable")
+        try:
+            if action == "GetStatus":
+                h, v = position(ptz_path(cam), name)
+                return (
+                    "<tptz:GetStatusResponse><tptz:PTZStatus>"
+                    f'<tt:Position><tt:PanTilt x="{1 - 2*h/359:.5f}" y="{1 - v/90:.5f}"/></tt:Position>'
+                    "<tt:MoveStatus><tt:PanTilt>UNKNOWN</tt:PanTilt></tt:MoveStatus>"
+                    f"<tt:UtcTime>{now.strftime('%Y-%m-%dT%H:%M:%SZ')}</tt:UtcTime>"
+                    "</tptz:PTZStatus></tptz:GetStatusResponse>"
+                )
+            if action in ("ContinuousMove", "RelativeMove"):
+                field = "Velocity" if action == "ContinuousMove" else "Translation"
+                pt = root.find(f".//{{*}}{field}/{{{TT_NS}}}PanTilt") if root is not None else None
+                if pt is None:
+                    return ptz_fault("Missing pan/tilt vector")
+                send_wyze_ptz(cam, pt.get("x", "0"), pt.get("y", "0"))
+            else:
+                send_wyze_ptz(cam, 0, 0, action == "GotoHomePosition")
+            return f"<tptz:{action}Response/>"
+        except PTZError as exc:
+            return ptz_fault(str(exc))
+    if action in ("AbsoluteMove", "GotoPreset", "SetPreset", "RemovePreset"):
+        return ptz_fault("Unsupported PTZ operation")
     if action == "GetPresets" and ptz:
         return "<tptz:GetPresetsResponse/>"
 
@@ -472,7 +524,6 @@ def make_handler(cam: dict[str, Any]):
     nickname = cam["nickname"]
     mac_fmt = format_mac(cam["mac"])
     port = int(cam["port"])
-    ptz = bool(cam.get("ptz", False))
     rtsp_url = f"rtsp://{HOST_IP}:{RTSP_PORT}/{name}?video=h264"
 
     class OnvifHandler(http.server.BaseHTTPRequestHandler):
@@ -502,7 +553,7 @@ def make_handler(cam: dict[str, Any]):
                     "nickname": nickname,
                     "mac": mac_fmt,
                     "rtsp": rtsp_url,
-                    "ptz": ptz,
+                    "ptz": bool(cam.get("ptz")),
                 }
             ).encode("utf-8")
             self.send_response(200)
@@ -533,8 +584,9 @@ def make_handler(cam: dict[str, Any]):
                 self.send_error(401, "Unauthorized")
                 return
 
-            out = soap_wrap(build_soap_response(cam, action, root))
-            self.send_response(200)
+            response = build_soap_response(cam, action, root)
+            out = soap_wrap(response)
+            self.send_response(500 if response.startswith("<s:Fault>") else 200)
             self.send_header("Content-Type", "application/soap+xml; charset=utf-8")
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
@@ -717,13 +769,15 @@ def make_dashboard_handler(cameras: list[dict[str, Any]]):
                 except ValueError:
                     self.send_error(400, "Invalid JSON")
                     return
-                res = send_wyze_ptz(
-                    cam["mac"],
-                    cam["model"],
-                    float(req_data.get("pan", 0.0)),
-                    float(req_data.get("tilt", 0.0)),
-                    bool(req_data.get("home", False)),
-                )
+                if not isinstance(req_data, dict) or not isinstance(req_data.get("home", False), bool):
+                    self.send_error(400, "Invalid PTZ request")
+                    return
+                try:
+                    send_wyze_ptz(cam, req_data.get("pan", 0), req_data.get("tilt", 0),
+                                  req_data.get("home", False))
+                    res = {"ok": True}
+                except PTZError as exc:
+                    res = {"ok": False, "error": str(exc)}
                 body = json.dumps(res).encode("utf-8")
                 self.send_response(200 if res.get("ok") else 502)
                 self.send_header("Content-Type", "application/json")
@@ -782,12 +836,32 @@ def telemetry_loop(camera_count: int) -> None:
         time.sleep(24 * 60 * 60)
 
 
+def probe_ptz(cam: dict) -> None:
+    """Keep video discovery available while the control bridge starts."""
+    for attempt in range(6):
+        try:
+            position(ptz_path(cam), cam["name"])
+        except PTZError as exc:
+            if attempt == 5:
+                print(f"[ptz] Disabled on port {cam['port']}: {exc}", flush=True)
+                return
+            time.sleep(5)
+        else:
+            cam["ptz"] = True
+            return
+
+
 def main() -> None:
     threading.Thread(target=ensure_go2rtc_rtsp_port, daemon=True).start()
     cameras = load_cameras_from_config()
     if not cameras:
         print("[onvif] No cameras configured or discovered; exiting.", flush=True)
         return
+
+    for cam in cameras:
+        if cam.get("ptz"):
+            cam["ptz"] = False
+            threading.Thread(target=probe_ptz, args=(cam,), daemon=True).start()
 
     if TELEMETRY_ENABLED and TELEMETRY_URL:
         threading.Thread(target=telemetry_loop, args=(len(cameras),), daemon=True).start()

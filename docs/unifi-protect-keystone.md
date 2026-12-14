@@ -48,7 +48,11 @@ For tuning vision models (Ollama / local GPU / Apple Silicon) and per-feature sw
 
 ## 4. Using PTZ Controls
 
-Cameras in `PTZ_MODELS` (`HL_PAN2`, `HL_PAN3`, `HL_PAN4`, `HL_PANP`, `WYZECP1_JEF`, `ME_WCO3`) automatically advertise the ONVIF PTZ service (`/onvif/ptz_service`). UniFi Protect exposes pan/tilt controls directly on the camera's live view, which `onvif-bridge` translates into Wyze API actions using your active session token in `config/wyze-bridge.state.json`.
+The bridge advertises PTZ only after the control service returns a valid camera position. The default WebRTC stream on Pan V3 delivers video but cannot drive the motor. A TUTK connection also needs a go2rtc build that implements Wyze position, rotation and stop commands.
+
+For separate control, set `PTZ_BRIDGE_URL` to a trusted private Wyze bridge running a TUTK session. The control camera must match the video camera by both name and MAC. Leave the variable empty to use the existing Wyze bridge. Verify `GET /api/cameras/<name>/ptz` returns the matching camera, status `ok` and horizontal and vertical coordinates. A 501 means that transport lacks PTZ. Keep the control bridge private and enable ONVIF authentication before enabling motors.
+
+Joystick samples move up to 15 degrees per axis. Stop is forwarded to the controller. The bridge reports motion state as unknown because the position API supplies no motor state. If the startup check fails for all six attempts, correct the control connection and restart the ONVIF service when safe.
 
 ## Troubleshooting
 
