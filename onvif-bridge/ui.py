@@ -643,7 +643,33 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     document.getElementById('btn-adopt').addEventListener('click', () => modal.showModal());
     document.getElementById('btn-close-modal').addEventListener('click', () => modal.close());
 
+    const ptzPrepared = new Map();
+    function preparePtz(event) {
+      const cam = event.target.closest('[data-direct-ptz]')?.dataset.directPtz;
+      if (!cam || document.hidden || ptzBusy.has(cam)) return;
+      const now = performance.now();
+      if (now - (ptzPrepared.get(cam) ?? -Infinity) < 90000) return;
+      ptzPrepared.set(cam, now);
+      // Only warm the connection. A button click always makes its own request.
+      fetch(`/api/ptz/${encodeURIComponent(cam)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prepare: true })
+      }).catch(() => ptzPrepared.delete(cam));
+    }
+    const ptzBusy = new Set();
+    const ptzPending = new Map();
+    for (const type of ['pointerover', 'focusin']) {
+      document.getElementById('grid').addEventListener(type, preparePtz);
+    }
+
     async function sendPtz(cam, pan, tilt, home = false, preset = '') {
+      if (ptzBusy.has(cam)) {
+        if (!home && !preset) ptzPending.set(cam, { pan, tilt, time: performance.now() });
+        else toast('Wait for the current move to finish');
+        return;
+      }
+      ptzBusy.add(cam);
+      let accepted = false;
       try {
         const res = await fetch(`/api/ptz/${encodeURIComponent(cam)}`, {
           method: 'POST',
@@ -652,10 +678,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         });
         const reply = await res.json().catch(() => null);
         if (res.status === 403) toast('PTZ denied. Check the trusted dashboard address.');
-        else if (res.ok && reply?.ok) toast(`PTZ command accepted for ${cam}`);
+        else if (res.ok && reply?.ok) {
+          toast(`PTZ command accepted for ${cam}`);
+          accepted = !home && !preset;
+          // Give the camera time to update its position before another relative step.
+          if (accepted) await new Promise(resolve => setTimeout(resolve, 300));
+        }
         else toast(reply?.error || `PTZ failed (${res.status})`);
       } catch {
         toast('PTZ request failed');
+      } finally {
+        ptzBusy.delete(cam);
+        const next = ptzPending.get(cam);
+        ptzPending.delete(cam);
+        if (next && accepted && !document.hidden && performance.now() - next.time < 1200) {
+          sendPtz(cam, next.pan, next.tilt);
+        } else if (next) toast('Move skipped. Try again.');
       }
     }
 
@@ -761,7 +799,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const ptzHtml = c.ptz ? `
           <div class="ptz-bar">
             <span class="ptz-label">PTZ</span>
-            <div class="ptz-pad">
+            <div class="ptz-pad" data-direct-ptz="${c.directPtz ? safeName : ''}">
               <button class="ptz-btn" type="button" aria-label="Pan left" data-ptz-cam="${safeName}" data-pan="-0.5" data-tilt="0">◀</button>
               <button class="ptz-btn" type="button" aria-label="Tilt up" data-ptz-cam="${safeName}" data-pan="0" data-tilt="0.5">▲</button>
               <button class="ptz-btn" type="button" aria-label="Home position" data-ptz-cam="${safeName}" data-home="1">⌂</button>

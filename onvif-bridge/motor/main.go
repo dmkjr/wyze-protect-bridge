@@ -62,7 +62,7 @@ func main() {
 	defer c.Close()
 	out := json.NewEncoder(os.Stdout)
 	for {
-		idle := time.AfterFunc(30*time.Second, func() { os.Exit(0) })
+		idle := time.AfterFunc(120*time.Second, func() { os.Exit(0) })
 		if !in.Scan() || !idle.Stop() {
 			return
 		}

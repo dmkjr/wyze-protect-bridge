@@ -334,7 +334,7 @@ def ptz_request(path: str, command: dict | None = None):
         raise PTZError("PTZ bridge unavailable or invalid response") from exc
 
 
-PAN3_CAMERAS = set(os.getenv("PAN3_DIRECT_CAMERAS", "").split(","))
+PAN3_CAMERAS = {n.strip() for n in os.getenv("PAN3_DIRECT_CAMERAS", "").split(",") if n.strip()}
 PTZ_DASHBOARD_IP = os.getenv("PTZ_DASHBOARD_IP", "")
 PTZ_CONTROLLER = os.getenv("PTZ_CONTROLLER_IP", "")
 MOTORS: dict[str, Motor] = {}
@@ -1166,6 +1166,7 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     "width": int(c.get("width", 1920)),
                     "height": int(c.get("height", 1080)),
                     "ptz": bool(c.get("ptz", False)),
+                    "directPtz": c["name"] in PAN3_CAMERAS,
                     "wakeable": bool(c.get("wakeable") or c.get("model") in WAKE_MODELS),
                     "enabled": bool(c.get("enabled", True)),
                     "presets": PTZ_CTRL.get_presets(c["name"]) if c.get("ptz") else [],
@@ -1263,7 +1264,11 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                 if not dashboard_motor_access(cam, self.client_address[0], self.headers):
                     self.send_error(403, "PTZ access denied")
                     return
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self.send_error(400, "Invalid payload length")
+                    return
                 if length < 0 or length > MAX_BODY_BYTES:
                     self.send_error(413, "Payload Too Large")
                     return
@@ -1277,7 +1282,14 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     self.send_error(400, "Invalid PTZ request")
                     return
                 try:
-                    if req_data.get("preset"):
+                    if "prepare" in req_data:
+                        if (len(req_data) != 1 or req_data["prepare"] is not True
+                                or cam_name not in PAN3_CAMERAS):
+                            self.send_error(400, "Invalid PTZ preparation")
+                            return
+                        # Performs a read only. The motor serializes concurrent requests.
+                        position(ptz_path(cam), cam_name)
+                    elif req_data.get("preset"):
                         goto_preset(cam, str(req_data["preset"]))
                     else:
                         send_wyze_ptz(cam, req_data.get("pan", 0), req_data.get("tilt", 0),

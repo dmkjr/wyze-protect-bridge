@@ -93,6 +93,49 @@ class TransportTest(unittest.TestCase):
                 server.ptz_path(dict(SAMPLE_CAM, mac="001122334455"))
             self.request.assert_not_called()
 
+    def test_dashboard_prepare_only_reads_an_authorized_motor(self):
+        import json
+        import threading
+        import urllib.request
+
+        cam = dict(SAMPLE_CAM, ptz=True)
+        with server.ThreadedTCPServer(("127.0.0.1", 0), server.make_dashboard_handler([cam])) as http:
+            port = http.server_address[1]
+            for key, value in {
+                "PAN3_CAMERAS": {cam["name"]}, "PTZ_CONTROLLER": "192.0.2.1",
+                "ONVIF_AUTH_REQUIRED": False, "HOST_IP": "127.0.0.1",
+                "DASHBOARD_PORT": port, "PTZ_DASHBOARD_IP": "127.0.0.1",
+            }.items():
+                self.enterContext(patch.object(server, key, value))
+            self.enterContext(patch.dict(server.MOTORS, {}, clear=True))
+            call = self.enterContext(patch.object(server.Motor, "call", return_value=POS["position"]))
+            base = f"http://127.0.0.1:{port}"
+
+            def post(data, origin=base):
+                req = urllib.request.Request(
+                    base + "/api/ptz/" + cam["name"], data=json.dumps(data).encode(),
+                    headers={"Content-Type": "application/json", "Origin": origin},
+                )
+                with urllib.request.urlopen(req, timeout=3) as result:
+                    return json.load(result)
+
+            thread = threading.Thread(target=http.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(HTTPError) as denied:
+                    post({"prepare": True}, "http://example.invalid")
+                self.assertEqual(denied.exception.code, 403)
+                with self.assertRaises(HTTPError) as invalid:
+                    post({"prepare": True, "pan": 1})
+                self.assertEqual(invalid.exception.code, 400)
+                call.assert_not_called()
+                self.assertEqual(post({"prepare": True}), {"ok": True})
+                call.assert_called_once_with(None)
+                self.request.assert_not_called()
+            finally:
+                http.shutdown()
+                thread.join(timeout=3)
+
     def test_dashboard_access_is_scoped_to_station_and_http_origin(self):
         station = "192.0.2.2"
         headers = {"Origin": "http://192.0.2.3:8088", "Host": "192.0.2.3:8088",
