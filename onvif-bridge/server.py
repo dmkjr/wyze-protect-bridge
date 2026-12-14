@@ -335,6 +335,7 @@ def ptz_request(path: str, command: dict | None = None):
 
 
 PAN3_CAMERAS = {n.strip() for n in os.getenv("PAN3_DIRECT_CAMERAS", "").split(",") if n.strip()}
+PAN3_INVERT_PTZ = {n.strip() for n in os.getenv("PAN3_INVERT_PTZ", "").split(",") if n.strip()}
 PTZ_DASHBOARD_IP = os.getenv("PTZ_DASHBOARD_IP", "")
 PTZ_CONTROLLER = os.getenv("PTZ_CONTROLLER_IP", "")
 MOTORS: dict[str, Motor] = {}
@@ -411,6 +412,19 @@ def axis(value) -> float:
     return number
 
 
+def ptz_sign(name: str) -> int:
+    """Map between view and motor axes. Stored presets stay in motor coordinates."""
+    return -1 if name in PAN3_CAMERAS and name in PAN3_INVERT_PTZ else 1
+
+
+def view_presets(name: str) -> list[dict]:
+    sign = ptz_sign(name)
+    return [
+        {**p, "pan": sign * p["pan"], "tilt": sign * p["tilt"]}
+        for p in PTZ_CTRL.get_presets(name)
+    ]
+
+
 def send_wyze_ptz(cam: dict, pan, tilt, home: bool = False) -> None:
     lock = PTZ_LOCKS.setdefault(cam["name"], threading.Lock())
     stopping = not home and not axis(pan) and not axis(tilt)
@@ -432,21 +446,23 @@ def _move(cam: dict, pan, tilt, home: bool) -> None:
     else:
         # Bound each joystick sample so a lost Stop cannot run to the travel limit.
         h, v = position(path, cam["name"])
+        sign = ptz_sign(cam["name"])
         command = {
             "action": "goto",
-            "horizontal": max(0, min(359, h - round(15 * x))),
-            "vertical": max(0, min(180, v - round(15 * y))),
+            "horizontal": max(0, min(359, h - sign * round(15 * x))),
+            "vertical": max(0, min(180, v - sign * round(15 * y))),
         }
     ptz_call(path, cam["name"], command)
 
 
 def absolute_move(cam, x, y):
-    h, v = round((1 - axis(x)) * 359 / 2), round((1 - axis(y)) * 90)
+    sign = ptz_sign(cam["name"])
+    h, v = round((1 - sign * axis(x)) * 359 / 2), round((1 - sign * axis(y)) * 90)
     ptz_call(ptz_path(cam), cam["name"], {"action": "goto", "horizontal": h, "vertical": v})
 
 
 def goto_preset(cam, token):
-    preset = next((p for p in PTZ_CTRL.get_presets(cam["name"]) if p["token"] == token), None)
+    preset = next((p for p in view_presets(cam["name"]) if p["token"] == token), None)
     if not preset:
         raise PTZError("Unknown preset")
     absolute_move(cam, preset["pan"], preset["tilt"])
@@ -778,9 +794,10 @@ def build_soap_response(
         try:
             if action == "GetStatus":
                 h, v = position(ptz_path(cam), name)
+                sign = ptz_sign(name)
                 return (
                     "<tptz:GetStatusResponse><tptz:PTZStatus>"
-                    f'<tt:Position><tt:PanTilt x="{1 - 2*h/359:.5f}" y="{1 - v/90:.5f}"/></tt:Position>'
+                    f'<tt:Position><tt:PanTilt x="{sign * (1 - 2*h/359):.5f}" y="{sign * (1 - v/90):.5f}"/></tt:Position>'
                     "<tt:MoveStatus><tt:PanTilt>UNKNOWN</tt:PanTilt></tt:MoveStatus>"
                     f"<tt:UtcTime>{now.strftime('%Y-%m-%dT%H:%M:%SZ')}</tt:UtcTime>"
                     "</tptz:PTZStatus></tptz:GetStatusResponse>"
@@ -816,7 +833,7 @@ def build_soap_response(
         items = "".join(
             f'<tptz:Preset token="{xml_escape(p["token"])}"><tt:Name>{xml_escape(p["name"])}</tt:Name>'
             f'<tt:PTZPosition><tt:PanTilt x="{p["pan"]:.2f}" y="{p["tilt"]:.2f}"/></tt:PTZPosition></tptz:Preset>'
-            for p in PTZ_CTRL.get_presets(name)
+            for p in view_presets(name)
         )
         return f"<tptz:GetPresetsResponse>{items}</tptz:GetPresetsResponse>"
     if action == "SetPreset" and ptz:
@@ -1169,7 +1186,7 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     "directPtz": c["name"] in PAN3_CAMERAS,
                     "wakeable": bool(c.get("wakeable") or c.get("model") in WAKE_MODELS),
                     "enabled": bool(c.get("enabled", True)),
-                    "presets": PTZ_CTRL.get_presets(c["name"]) if c.get("ptz") else [],
+                    "presets": view_presets(c["name"]) if c.get("ptz") else [],
                     "health": (h := get_combined_health(c["name"])),
                     "events": EVENTS.get_camera_event_status(c["name"]),
                     "keystone": compute_keystone_readiness(c, h),

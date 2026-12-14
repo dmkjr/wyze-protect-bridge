@@ -54,6 +54,8 @@ For a Pan V3 reachable on a private routed network, set `PAN3_DIRECT_CAMERAS` to
 
 For an external control bridge instead, set `PTZ_BRIDGE_URL` to a trusted private Wyze bridge running a TUTK session. The control camera must match the video camera by both name and MAC. Leave the variable empty to use the existing Wyze bridge. Verify `GET /api/cameras/<name>/ptz` returns the matching camera, status `ok` and horizontal and vertical coordinates. A 501 means that transport lacks PTZ. Keep the control bridge private and enable ONVIF authentication before enabling motors.
 
+If both directions are reversed in the video, add that camera’s exact bridge name to `PAN3_INVERT_PTZ` (comma-separated). This affects only cameras also listed in `PAN3_DIRECT_CAMERAS`. The dashboard and ONVIF use the same corrected axes. Saved presets keep their physical targets.
+
 Joystick samples move up to 15 degrees per axis. Stop is forwarded to the controller. The bridge reports motion state as unknown because the position API supplies no motor state. If the startup check fails for all six attempts, correct the control connection and restart the ONVIF service when safe.
 
 ## Troubleshooting

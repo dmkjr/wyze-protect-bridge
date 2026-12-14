@@ -14,6 +14,54 @@ class TransportTest(unittest.TestCase):
         self.enterContext(patch.object(server, "PTZ_URL", server.WYZE_BRIDGE_URL))
         self.request = self.enterContext(patch.object(server, "ptz_request"))
 
+    def invert_direct_camera(self):
+        name = SAMPLE_CAM["name"]
+        self.enterContext(patch.object(server, "PAN3_CAMERAS", {name}))
+        self.enterContext(patch.object(server, "PAN3_INVERT_PTZ", {name}))
+        self.enterContext(patch.dict(server.MOTORS, {}, clear=True))
+        return self.enterContext(patch.object(server.Motor, "call"))
+
+    def test_inverted_direct_arrows_and_limits(self):
+        motor = self.invert_direct_camera()
+        for x, y, h, v in [(0.5, 0, 358, 101), (-0.5, 0, 342, 101),
+                           (0, 0.5, 350, 109), (0, -0.5, 350, 93), (1, 1, 359, 116)]:
+            with self.subTest(x=x, y=y):
+                motor.side_effect = [{"horizontal": 350, "vertical": 101}, True]
+                server.send_wyze_ptz(SAMPLE_CAM, x, y)
+                motor.assert_called_with({"action": "goto", "horizontal": h, "vertical": v})
+        for action, field in [("ContinuousMove", "Velocity"), ("RelativeMove", "Translation")]:
+            motor.side_effect = [POS["position"], True]
+            root = ET.fromstring(
+                f'<{action} xmlns:tt="{server.TT_NS}"><{field}>'
+                f'<tt:PanTilt x="-1" y="1"/></{field}></{action}>'
+            )
+            self.assertIn(action + "Response", server.build_soap_response(SAMPLE_CAM, action, root))
+            motor.assert_called_with({"action": "goto", "horizontal": 165, "vertical": 105})
+        self.request.assert_not_called()
+
+    def test_inversion_preserves_presets_and_maps_absolute_status(self):
+        motor = self.invert_direct_camera()
+        motor.return_value = {"horizontal": 359, "vertical": 0}
+        status = server.build_soap_response(SAMPLE_CAM, "GetStatus")
+        self.assertIn('x="1.00000" y="-1.00000"', status)
+        server.absolute_move(SAMPLE_CAM, 1, -1)
+        target = {"action": "goto", "horizontal": 359, "vertical": 0}
+        motor.assert_called_with(target)
+        saved = {"token": "1", "name": "Desk", "pan": -1, "tilt": 1}
+        with patch.object(server.PTZ_CTRL, "get_presets", return_value=[saved]):
+            reply = server.build_soap_response(SAMPLE_CAM, "GetPresets")
+            self.assertIn('x="1.00" y="-1.00"', reply)
+            motor.reset_mock()
+            server.goto_preset(SAMPLE_CAM, "1")
+            motor.assert_called_once_with(target)
+            self.assertEqual(saved["pan"], -1)
+        with patch.object(server.PTZ_CTRL, "set_preset", return_value="1") as store:
+            server.build_soap_response(SAMPLE_CAM, "SetPreset")
+            self.assertEqual(store.call_args.kwargs["position"], (-1, 1))
+        self.assertEqual(server.ptz_sign("different_camera"), 1)
+        with patch.object(server, "PAN3_CAMERAS", set()):
+            self.assertEqual(server.ptz_sign(SAMPLE_CAM["name"]), 1)
+
     def test_move_bounded_and_diagonal(self):
         self.request.side_effect = [POS, OK]
         root = ET.fromstring(
