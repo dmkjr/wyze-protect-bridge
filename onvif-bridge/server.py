@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from pan3 import Motor, MotorError
 from ui import DASHBOARD_HTML
 
 HOST_IP = os.getenv("HOST_IP", "127.0.0.1")
@@ -222,10 +223,25 @@ def ptz_request(path: str, command: dict | None = None):
         raise PTZError("PTZ bridge unavailable or invalid response") from exc
 
 
+PAN3_CAMERAS = set(os.getenv("PAN3_DIRECT_CAMERAS", "").split(","))
+PTZ_CONTROLLER = os.getenv("PTZ_CONTROLLER_IP", "")
+MOTORS: dict[str, Motor] = {}
+
+
+def motor_access(cam, source):
+    return cam["name"] not in PAN3_CAMERAS or ONVIF_AUTH_REQUIRED or source == PTZ_CONTROLLER
+
+
 def ptz_path(cam: dict) -> str:
     name = cam["name"]
     if not name or name in (".", ".."):
         raise PTZError("Invalid camera")
+    if name in PAN3_CAMERAS:
+        if cam["model"] != "HL_PAN3" or not cam.get("mac"):
+            raise PTZError("Direct control requires a Pan V3")
+        if MOTORS.setdefault(name, Motor(cam["mac"])).mac != cam["mac"]:
+            raise PTZError("Camera identity changed")
+        return "direct"
     if PTZ_URL != WYZE_BRIDGE_URL:
         # Separate control and video inventories can reuse the same nickname.
         inventory = ptz_request("")
@@ -240,6 +256,11 @@ def ptz_path(cam: dict) -> str:
 
 
 def ptz_call(path: str, name: str, command: dict | None = None) -> dict:
+    if path == "direct":
+        try:
+            return {"position": MOTORS[name].call(command)}
+        except MotorError as exc:
+            raise PTZError(str(exc)) from exc
     reply = ptz_request(path, command)
     if not isinstance(reply, dict) or reply.get("status") != "ok" or reply.get("camera") != name:
         raise PTZError("PTZ command was not acknowledged")
@@ -584,6 +605,9 @@ def make_handler(cam: dict[str, Any]):
                 self.send_error(401, "Unauthorized")
                 return
 
+            if action in ("ContinuousMove", "RelativeMove", "Stop", "GotoHomePosition", "GetStatus") and not motor_access(cam, self.client_address[0]):
+                self.send_error(403, "PTZ access denied")
+                return
             response = build_soap_response(cam, action, root)
             out = soap_wrap(response)
             self.send_response(500 if response.startswith("<s:Fault>") else 200)
@@ -759,8 +783,11 @@ def make_dashboard_handler(cameras: list[dict[str, Any]]):
                 if not cam or not cam.get("ptz"):
                     self.send_error(404, "PTZ camera not found")
                     return
+                if not motor_access(cam, self.client_address[0]):
+                    self.send_error(403, "PTZ access denied")
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
-                if length > MAX_BODY_BYTES:
+                if length < 0 or length > MAX_BODY_BYTES:
                     self.send_error(413, "Payload Too Large")
                     return
                 raw = self.rfile.read(length) if length else b"{}"

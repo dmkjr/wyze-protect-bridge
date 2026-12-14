@@ -1,7 +1,16 @@
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS motor
+WORKDIR /src
+COPY motor/go.mod motor/go.sum ./
+RUN go mod download
+COPY motor/*.go ./
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -o /wyze-motor .
+
 FROM python:3.13-slim
 
 WORKDIR /app
-COPY server.py ui.py /app/
+COPY --from=motor /wyze-motor /app/
+COPY server.py ui.py pan3.py /app/
 
 ENV PYTHONUNBUFFERED=1
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

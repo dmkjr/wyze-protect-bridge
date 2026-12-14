@@ -78,3 +78,30 @@ class TransportTest(unittest.TestCase):
         self.request.return_value = POS
         server.probe_ptz(cam)
         self.assertTrue(cam["ptz"])
+
+    def test_direct_pan3_access_and_stop(self):
+        with patch.object(server, "PAN3_CAMERAS", {"dayroom_cam"}), patch.object(
+            server, "PTZ_CONTROLLER", "192.0.2.1"
+        ), patch.object(server, "ONVIF_AUTH_REQUIRED", False), patch.dict(
+            server.MOTORS, {}, clear=True
+        ), patch.object(server.Motor, "call", return_value=True) as call:
+            self.assertFalse(server.motor_access(SAMPLE_CAM, "192.0.2.2"))
+            self.assertTrue(server.motor_access(SAMPLE_CAM, "192.0.2.1"))
+            server.send_wyze_ptz(SAMPLE_CAM, 0, 0)
+            call.assert_called_once_with({"action": "move", "direction": "stop"})
+            with self.assertRaises(server.PTZError):
+                server.ptz_path(dict(SAMPLE_CAM, mac="001122334455"))
+            self.request.assert_not_called()
+
+    def test_direct_pan3_rejects_public_host(self):
+        import pan3
+        with patch.object(pan3, "STATE") as state, patch.object(
+            pan3.urllib.request, "urlopen"
+        ) as request:
+            state.read_bytes.return_value = b'{"auth":{"access_token":"test","phone_id":"test"}}'
+            request.return_value.__enter__.return_value.read.return_value = (
+                b'{"data":{"device_list":[{"mac":"123","product_model":"HL_PAN3",'
+                b'"device_params":{"ip":"8.8.8.8","dtls":1,"p2p_id":"test"},"enr":"test"}]}}'
+            )
+            with self.assertRaises(pan3.MotorError):
+                pan3.camera_url("123")
