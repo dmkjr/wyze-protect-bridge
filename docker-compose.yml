@@ -42,6 +42,8 @@ services:
       - ONVIF_PASS=${ONVIF_PASS:-wyze1234}
       - ONVIF_AUTH_REQUIRED=${ONVIF_AUTH_REQUIRED:-false}
       - WS_DISCOVERY=${WS_DISCOVERY:-true}
+      - PROTECT_AUDIO_AAC=${PROTECT_AUDIO_AAC:-true}
+      - PROTECT_SUBSTREAM=${PROTECT_SUBSTREAM:-false}
       - TELEMETRY=${TELEMETRY:-true}
     volumes:
       - ./config:/wyze-config

@@ -33,14 +33,42 @@ class TestOnvifResponses(unittest.TestCase):
         self.assertEqual(server.format_mac("AA11BB22CC33"), "AA:11:BB:22:CC:33")
         self.assertEqual(server.format_mac("aa-11-bb-22-cc-33"), "AA:11:BB:22:CC:33")
 
-    def test_get_stream_uri_uses_h264_query(self):
+    def test_get_stream_uri_aac_and_video_only_and_substream(self):
         with patch.object(server, "HOST_IP", "192.168.1.50"), patch.object(
             server, "RTSP_PORT", 8555
         ):
-            xml_body = server.build_soap_response(SAMPLE_CAM, "GetStreamUri")
-            doc = ET.fromstring(server.soap_wrap(xml_body))
-            uri = doc.findtext(".//{http://www.onvif.org/ver10/schema}Uri")
-            self.assertEqual(uri, "rtsp://192.168.1.50:8555/dayroom_cam?video=h264")
+            with patch.object(server, "PROTECT_AUDIO_AAC", True), patch.object(
+                server, "PROTECT_SUBSTREAM", False
+            ):
+                xml_body = server.build_soap_response(SAMPLE_CAM, "GetStreamUri")
+                doc = ET.fromstring(server.soap_wrap(xml_body))
+                uri = doc.findtext(".//{http://www.onvif.org/ver10/schema}Uri")
+                self.assertEqual(uri, "rtsp://192.168.1.50:8555/dayroom_cam_protect")
+
+                prof_xml = server.build_soap_response(SAMPLE_CAM, "GetProfiles")
+                self.assertIn("<tt:Encoding>AAC</tt:Encoding>", prof_xml)
+                self.assertNotIn("Profile_dayroom_cam_sub", prof_xml)
+
+            with patch.object(server, "PROTECT_AUDIO_AAC", False):
+                xml_body = server.build_soap_response(SAMPLE_CAM, "GetStreamUri")
+                doc = ET.fromstring(server.soap_wrap(xml_body))
+                uri = doc.findtext(".//{http://www.onvif.org/ver10/schema}Uri")
+                self.assertEqual(uri, "rtsp://192.168.1.50:8555/dayroom_cam?video=h264")
+
+            with patch.object(server, "PROTECT_AUDIO_AAC", True), patch.object(
+                server, "PROTECT_SUBSTREAM", True
+            ):
+                prof_xml = server.build_soap_response(SAMPLE_CAM, "GetProfiles")
+                self.assertIn("Profile_dayroom_cam_sub", prof_xml)
+                sub_req = ET.fromstring(
+                    '<trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl">'
+                    "<trt:ProfileToken>Profile_dayroom_cam_sub</trt:ProfileToken>"
+                    "</trt:GetStreamUri>"
+                )
+                sub_body = server.build_soap_response(SAMPLE_CAM, "GetStreamUri", sub_req)
+                sub_doc = ET.fromstring(server.soap_wrap(sub_body))
+                sub_uri = sub_doc.findtext(".//{http://www.onvif.org/ver10/schema}Uri")
+                self.assertEqual(sub_uri, "rtsp://192.168.1.50:8555/dayroom_cam_sub")
 
     def test_get_device_info_and_network_interfaces(self):
         xml_body = server.build_soap_response(SAMPLE_CAM, "GetDeviceInformation")
@@ -127,6 +155,112 @@ class TestTelemetryPrivacy(unittest.TestCase):
         self.assertNotIn("mac", payload)
         self.assertNotIn("ip", payload)
         self.assertNotIn("email", payload)
+
+
+class TestPtzAndWatchdog(unittest.TestCase):
+    def test_onvif_ptz_config_options_and_presets(self):
+        import tempfile
+
+        from ptz import PtzController
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = PtzController(
+                state_json=f"{td}/state.json",
+                presets_json=f"{td}/presets.json",
+                min_interval=5.0,
+            )
+            with patch.object(server, "PTZ_CTRL", ctrl):
+                opts = server.build_soap_response(SAMPLE_CAM, "GetConfigurationOptions")
+                doc = ET.fromstring(server.soap_wrap(opts))
+                self.assertIsNotNone(
+                    doc.find(".//{http://www.onvif.org/ver10/schema}ContinuousPanTiltVelocitySpace")
+                )
+
+                tok = ctrl.set_preset("dayroom_cam", name="Doorway")
+                self.assertEqual(tok, "1")
+                presets_xml = server.build_soap_response(SAMPLE_CAM, "GetPresets")
+                self.assertIn("Doorway", presets_xml)
+                self.assertTrue(ctrl.remove_preset("dayroom_cam", tok))
+
+            # Rate-limit debounce check
+            with patch.object(ctrl, "_dispatch_wyze_cloud", return_value={"ok": True}) as mock_send:
+                r1 = ctrl.move("dayroom_cam", "AA11BB22CC33", "HL_PAN3", pan=0.5)
+                r2 = ctrl.move("dayroom_cam", "AA11BB22CC33", "HL_PAN3", pan=0.5)
+                self.assertTrue(r1["ok"])
+                self.assertTrue(r2.get("debounced"))
+                self.assertEqual(mock_send.call_count, 1)
+
+    def test_watchdog_detects_stalled_webrtc_and_protect_consumer(self):
+        from watchdog import StreamWatchdog
+
+        wd = StreamWatchdog("http://127.0.0.1:1984", stall_checks=2)
+        stalled_payload = {
+            "dayroom_cam": {
+                "producers": [
+                    {"format_name": "webrtc/wyze", "bytes_recv": 0, "url": "wss://example"}
+                ],
+                "consumers": [
+                    {"format_name": "rtsp", "user_agent": "Media Server (www.ui.com)"}
+                ],
+            }
+        }
+        # First check: stall count = 1 (not yet reset)
+        self.assertEqual(wd.inspect_streams_payload(stalled_payload, now=100.0), [])
+        # Second consecutive check with 0 bytes: triggers reset
+        self.assertEqual(wd.inspect_streams_payload(stalled_payload, now=130.0), ["dayroom_cam"])
+        metrics = wd.get_metrics("dayroom_cam")
+        self.assertTrue(metrics["stalled"])
+        self.assertTrue(metrics["protect_connected"])
+
+    def test_watchdog_registers_aac_protect_and_sub_streams(self):
+        from watchdog import StreamWatchdog
+
+        wd = StreamWatchdog("http://127.0.0.1:1984", audio_aac=True, substream=True)
+        registered = []
+        with patch.object(wd, "_put_stream", side_effect=lambda n, s: registered.append((n, s))):
+            wd.ensure_protect_streams(["dayroom_cam"], existing_streams={})
+        self.assertEqual(
+            registered,
+            [
+                ("dayroom_cam_protect", "ffmpeg:dayroom_cam#video=copy#audio=aac"),
+                ("dayroom_cam_sub", "ffmpeg:dayroom_cam#video=h264#width=640#audio=aac"),
+            ],
+        )
+
+
+class TestCameraRegistry(unittest.TestCase):
+    def test_deterministic_mac_port_persistence_and_toggle(self):
+        import tempfile
+
+        from registry import CameraRegistry
+
+        with tempfile.TemporaryDirectory() as td:
+            reg_file = f"{td}/onvif-registry.json"
+            reg1 = CameraRegistry(registry_file=reg_file, base_port=8001)
+            reg1.seed_static([SAMPLE_CAM])
+            newly = reg1.sync_from_list(
+                [
+                    {"name": "dayroom_cam", "nickname": "Dayroom Cam", "mac": "AA11BB22CC33", "model": "HL_PAN3"},
+                    {"name": "front_door", "nickname": "Front Door", "mac": "DD44EE55FF66", "model": "HL_CAM4"},
+                ]
+            )
+            self.assertEqual(len(newly), 1)
+            self.assertEqual(newly[0]["port"], 8001)  # 8002 was seeded by SAMPLE_CAM
+
+            reg1.set_enabled("front_door", False)
+            self.assertEqual([c["name"] for c in reg1.enabled_cameras()], ["dayroom_cam"])
+
+            # Reload from disk and verify ports + enabled flags survived
+            reg2 = CameraRegistry(registry_file=reg_file, base_port=8001)
+            reg2.sync_from_list(
+                [
+                    {"name": "front_door", "nickname": "Front Door", "mac": "DD44EE55FF66", "model": "HL_CAM4"},
+                    {"name": "dayroom_cam", "nickname": "Dayroom Cam", "mac": "AA11BB22CC33", "model": "HL_PAN3"},
+                ]
+            )
+            self.assertEqual(reg2.get("dayroom_cam")["port"], 8002)
+            self.assertEqual(reg2.get("front_door")["port"], 8001)
+            self.assertFalse(reg2.get("front_door")["enabled"])
 
 
 if __name__ == "__main__":

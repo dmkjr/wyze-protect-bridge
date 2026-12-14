@@ -10,7 +10,7 @@ FROM python:3.13-slim
 
 WORKDIR /app
 COPY --from=motor /wyze-motor /app/
-COPY server.py ui.py pan3.py /app/
+COPY server.py ui.py pan3.py ptz.py watchdog.py registry.py /app/
 
 ENV PYTHONUNBUFFERED=1
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

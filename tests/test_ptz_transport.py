@@ -105,3 +105,27 @@ class TransportTest(unittest.TestCase):
             )
             with self.assertRaises(pan3.MotorError):
                 pan3.camera_url("123")
+
+    def test_preset_recall_uses_motor_coordinates(self):
+        with patch.object(server.PTZ_CTRL, "get_presets", return_value=[
+            {"token": "1", "pan": -1, "tilt": 0}
+        ]):
+            self.request.return_value = OK
+            server.goto_preset(SAMPLE_CAM, "1")
+            self.request.assert_called_once_with("/dayroom_cam/ptz", {
+                "action": "goto", "horizontal": 359, "vertical": 90,
+            })
+            with self.assertRaises(server.PTZError):
+                server.goto_preset(SAMPLE_CAM, "2")
+
+    def test_absolute_move_uses_camera_transport(self):
+        self.request.return_value = OK
+        root = ET.fromstring(
+            f'<AbsoluteMove xmlns:tt="{server.TT_NS}"><Position>'
+            '<tt:PanTilt x="1" y="1"/></Position></AbsoluteMove>'
+        )
+        reply = server.build_soap_response(SAMPLE_CAM, "AbsoluteMove", root)
+        self.assertIn("AbsoluteMoveResponse", reply)
+        self.request.assert_called_once_with("/dayroom_cam/ptz", {
+            "action": "goto", "horizontal": 0, "vertical": 0,
+        })

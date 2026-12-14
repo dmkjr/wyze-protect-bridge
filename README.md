@@ -114,6 +114,8 @@ See [PTZ setup](docs/unifi-protect-keystone.md#4-using-ptz-controls) for control
 | `ONVIF_USER` / `ONVIF_PASS` | `wyze` / `wyze1234` | Credentials for ONVIF adoption |
 | `ONVIF_AUTH_REQUIRED` | `false` | Set `true` to enforce HTTP Basic / WS-Security UsernameToken auth on ONVIF SOAP requests |
 | `WS_DISCOVERY` | `true` | Enable UDP multicast WS-Discovery (`239.255.255.250:3702`) for UniFi Protect auto-discovery |
+| `PROTECT_AUDIO_AAC` | `true` | Auto-register H.264-copy + AAC audio streams (`<cam>_protect`) in `go2rtc` for UniFi Protect live audio & Keystone Smart Audio detections |
+| `PROTECT_SUBSTREAM` | `false` | Set `true` to advertise a second `640×360` ONVIF substream profile (`Profile_<cam>_sub`) for Protect multi-view grids |
 | `TELEMETRY` | `true` | Set `false` to opt out of anonymous install & camera-count telemetry |
 
 ## Privacy & Anonymous Telemetry

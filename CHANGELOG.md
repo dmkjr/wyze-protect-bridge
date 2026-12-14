@@ -5,6 +5,32 @@ All notable changes to **Wyze Protect Bridge** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-14
+
+### Added
+- **AAC Audio Transcode for UniFi Protect & Keystone Smart Audio (`PROTECT_AUDIO_AAC=true`):**
+  - Automatically registers `<cam>_protect` streams in `go2rtc` (`ffmpeg:<cam>#video=copy#audio=aac`) — zero video re-encoding, pure H.264 copy + AAC audio.
+  - Advertises `AudioSourceConfiguration` and `AudioEncoderConfiguration` (`AAC`, 8 kHz) in ONVIF `GetProfiles`, unlocking live audio in UniFi Protect and Keystone's 9 Smart Audio alarms & speech transcripts.
+- **Optional Dual-Profile ONVIF Substream (`PROTECT_SUBSTREAM=true`):**
+  - Advertises a secondary `640×360` `Profile_<cam>_sub` in `GetProfiles` and routes `GetStreamUri` to `<cam>_sub` for faster Protect mobile/grid loading.
+- **Deterministic MAC-Keyed Port Registry & Dynamic Fleet Sync (`onvif-bridge/registry.py`):**
+  - Persists stable `MAC -> {port, enabled}` mappings in `/wyze-config/onvif-registry.json` so UniFi Protect never loses adopted cameras across restarts or newly added devices.
+  - Polls `wyze-bridge` every 60s to hot-discover new cameras without restarting the container.
+- **One-Click Protect Exposure & AI Port Slot Counter in Dashboard (`onvif-bridge/ui.py`):**
+  - Toggle any Wyze camera **Protect ON / OFF** directly from the Dashboard (`POST /api/cameras/<name>/onvif`), dynamically binding/unbinding its ONVIF port and WS-Discovery advertisement.
+  - Displays a live `N / 10 AI Port` slot counter, `AAC Audio ON / Video Only` badge, and an **In Protect** filter tab.
+
+## [1.3.0] - 2026-12-14
+
+### Added
+- **Full ONVIF PTZ Service & Persistent Presets (`onvif-bridge/ptz.py`):**
+  - Added `GetConfigurationOptions`, `AbsoluteMove`, `SetPreset`, `GotoPreset`, and `RemovePreset` alongside `ContinuousMove`, `RelativeMove`, `GotoHomePosition`, and `Stop` so UniFi Protect activates native PTZ joystick and preset controls.
+  - Added rate-limit debouncing (`PTZ_MIN_INTERVAL=0.6s`), persistent preset storage (`/wyze-config/ptz-presets.json`), and preset recall buttons in the Dashboard PTZ pad.
+- **WebRTC Stall Watchdog & Live Stream Health (`onvif-bridge/watchdog.py`):**
+  - Monitors `go2rtc` `/api/streams` every 30s and automatically resets stalled `webrtc/wyze` producers with exponential backoff without disrupting healthy cameras.
+  - Surfaces live per-camera telemetry (`Protect Connected`, `bytes_recv`, `Stalled` badge) and a one-click **↻ Reset Stream** button (`POST /api/restart-stream/<cam>`) on every Dashboard card.
+- **12-Month Technical Roadmap (`docs/ROADMAP.md`):** Added prioritized P0–P3 engineering roadmap for contributors and agents.
+
 ## [1.2.0] - 2026-12-12
 
 ### Added
