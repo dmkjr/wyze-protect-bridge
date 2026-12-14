@@ -1,0 +1,167 @@
+import unittest
+import xml.etree.ElementTree as ET
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from test_onvif_bridge import SAMPLE_CAM, server
+
+OK = {"status": "ok", "camera": SAMPLE_CAM["name"]}
+POS = dict(OK, position={"horizontal": 180, "vertical": 90})
+
+
+class TransportTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(server, "PTZ_URL", server.WYZE_BRIDGE_URL))
+        self.request = self.enterContext(patch.object(server, "ptz_request"))
+
+    def test_move_bounded_and_diagonal(self):
+        self.request.side_effect = [POS, OK]
+        root = ET.fromstring(
+            f'<Velocity xmlns:tt="{server.TT_NS}"><tt:PanTilt x="1" y="-1"/></Velocity>'
+        )
+        body = ET.Element("Body")
+        body.append(root)
+        reply = server.build_soap_response(SAMPLE_CAM, "ContinuousMove", body)
+        self.assertIn("ContinuousMoveResponse", reply)
+        self.request.assert_called_with("/dayroom_cam/ptz", {
+            "action": "goto", "horizontal": 165, "vertical": 105,
+        })
+
+    def test_stop_and_home_reach_controller(self):
+        self.request.return_value = OK
+        for action, cmd in (("Stop", {"action": "move", "direction": "stop"}),
+                            ("GotoHomePosition", {"action": "home"})):
+            self.assertIn(action + "Response", server.build_soap_response(SAMPLE_CAM, action))
+            self.request.assert_called_with("/dayroom_cam/ptz", cmd)
+
+    def test_failed_stop_is_fault(self):
+        self.request.return_value = {"status": "error"}
+        reply = server.build_soap_response(SAMPLE_CAM, "Stop")
+        self.assertIn("s:Fault", reply)
+        ET.fromstring(server.soap_wrap(reply))
+
+    def test_status_uses_actual_position(self):
+        self.request.return_value = dict(OK, position={"horizontal": 359, "vertical": 0})
+        reply = server.build_soap_response(SAMPLE_CAM, "GetStatus")
+        self.assertIn('x="-1.00000" y="1.00000"', reply)
+        self.assertNotIn("IDLE", reply)
+
+    def test_other_camera_cannot_receive_command(self):
+        with patch.object(server, "PTZ_URL", "http://127.0.0.1:5001"):
+            self.request.return_value = [dict(SAMPLE_CAM, mac="001122334455")]
+            with self.assertRaises(server.PTZError):
+                server.send_wyze_ptz(SAMPLE_CAM, 1, 0)
+            self.request.assert_called_once_with("")
+
+    def test_invalid_input_never_moves(self):
+        for value in ("NaN", "inf", 2, None):
+            with self.assertRaises(server.PTZError):
+                server.send_wyze_ptz(SAMPLE_CAM, value, 0)
+        self.request.assert_not_called()
+
+    def test_no_cloud_fallback(self):
+        error = HTTPError("http://localhost", 501, "unsupported", {}, None)
+        with patch.object(server, "ptz_request", self.real_request), patch.object(
+            server.urllib.request, "urlopen", side_effect=error
+        ) as send:
+            self.assertIn("TUTK", server.build_soap_response(SAMPLE_CAM, "GetStatus"))
+            send.assert_called_once()
+
+    real_request = staticmethod(server.ptz_request)
+
+    def test_probe_requires_valid_position(self):
+        cam = dict(SAMPLE_CAM, ptz=False)
+        self.request.return_value = OK
+        with patch.object(server.time, "sleep"), patch("builtins.print"):
+            server.probe_ptz(cam)
+        self.assertFalse(cam["ptz"])
+        self.request.return_value = POS
+        server.probe_ptz(cam)
+        self.assertTrue(cam["ptz"])
+
+    def test_direct_pan3_access_and_stop(self):
+        with patch.object(server, "PAN3_CAMERAS", {"dayroom_cam"}), patch.object(
+            server, "PTZ_CONTROLLER", "192.0.2.1"
+        ), patch.object(server, "ONVIF_AUTH_REQUIRED", False), patch.dict(
+            server.MOTORS, {}, clear=True
+        ), patch.object(server.Motor, "call", return_value=True) as call:
+            self.assertFalse(server.motor_access(SAMPLE_CAM, "192.0.2.2"))
+            self.assertTrue(server.motor_access(SAMPLE_CAM, "192.0.2.1"))
+            server.send_wyze_ptz(SAMPLE_CAM, 0, 0)
+            call.assert_called_once_with({"action": "move", "direction": "stop"})
+            with self.assertRaises(server.PTZError):
+                server.ptz_path(dict(SAMPLE_CAM, mac="001122334455"))
+            self.request.assert_not_called()
+
+    def test_dashboard_access_is_scoped_to_station_and_http_origin(self):
+        station = "192.0.2.2"
+        headers = {"Origin": "http://192.0.2.3:8088", "Host": "192.0.2.3:8088",
+                   "Content-Type": "application/json"}
+        for key, value in {
+            "PAN3_CAMERAS": {"dayroom_cam"}, "PTZ_CONTROLLER": "192.0.2.1",
+            "ONVIF_AUTH_REQUIRED": False, "HOST_IP": "192.0.2.3",
+            "DASHBOARD_PORT": 8088, "PTZ_DASHBOARD_IP": station,
+        }.items():
+            self.enterContext(patch.object(server, key, value))
+        self.assertTrue(server.dashboard_motor_access(SAMPLE_CAM, station, headers))
+        self.assertFalse(server.motor_access(SAMPLE_CAM, station))
+        self.assertFalse(server.dashboard_motor_access(SAMPLE_CAM, "192.0.2.4", headers))
+        for key in headers:
+            invalid = {**headers, key: "invalid"}
+            self.assertFalse(server.dashboard_motor_access(SAMPLE_CAM, station, invalid))
+        with patch.object(server, "PTZ_DASHBOARD_IP", ""):
+            self.assertFalse(server.dashboard_motor_access(SAMPLE_CAM, station, headers))
+
+    def test_dashboard_and_onvif_share_movement_lock_across_registry_copies(self):
+        import threading
+        lock = threading.Lock()
+        with patch.dict(server.PTZ_LOCKS, {SAMPLE_CAM["name"]: lock}), lock:
+            with self.assertRaisesRegex(server.PTZError, "busy"):
+                server.send_wyze_ptz(dict(SAMPLE_CAM), 1, 0)
+        self.request.assert_not_called()
+
+    def test_direct_pan3_rejects_public_host(self):
+        import pan3
+        with patch.object(pan3, "STATE") as state, patch.object(
+            pan3.urllib.request, "urlopen"
+        ) as request:
+            state.read_bytes.return_value = b'{"auth":{"access_token":"test","phone_id":"test"}}'
+            request.return_value.__enter__.return_value.read.return_value = (
+                b'{"data":{"device_list":[{"mac":"123","product_model":"HL_PAN3",'
+                b'"device_params":{"ip":"8.8.8.8","dtls":1,"p2p_id":"test"},"enr":"test"}]}}'
+            )
+            with self.assertRaises(pan3.MotorError):
+                pan3.camera_url("123")
+
+    def test_preset_recall_uses_motor_coordinates(self):
+        with patch.object(server.PTZ_CTRL, "get_presets", return_value=[
+            {"token": "1", "pan": -1, "tilt": 0}
+        ]):
+            self.request.return_value = OK
+            server.goto_preset(SAMPLE_CAM, "1")
+            self.request.assert_called_once_with("/dayroom_cam/ptz", {
+                "action": "goto", "horizontal": 359, "vertical": 90,
+            })
+            with self.assertRaises(server.PTZError):
+                server.goto_preset(SAMPLE_CAM, "2")
+
+    def test_absolute_move_uses_camera_transport(self):
+        self.request.return_value = OK
+        root = ET.fromstring(
+            f'<AbsoluteMove xmlns:tt="{server.TT_NS}"><Position>'
+            '<tt:PanTilt x="1" y="1"/></Position></AbsoluteMove>'
+        )
+        reply = server.build_soap_response(SAMPLE_CAM, "AbsoluteMove", root)
+        self.assertIn("AbsoluteMoveResponse", reply)
+        self.request.assert_called_once_with("/dayroom_cam/ptz", {
+            "action": "goto", "horizontal": 0, "vertical": 0,
+        })
+
+    def test_zoom_only_request_does_not_command_the_motor(self):
+        root = ET.fromstring(
+            f'<ContinuousMove xmlns:tt="{server.TT_NS}"><Velocity>'
+            '<tt:PanTilt x="0" y="0"/><tt:Zoom x="0.75"/></Velocity></ContinuousMove>'
+        )
+        reply = server.build_soap_response(SAMPLE_CAM, "ContinuousMove", root)
+        self.assertIn("Optical zoom unavailable", reply)
+        self.request.assert_not_called()

@@ -650,7 +650,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ pan, tilt, home, preset })
         });
-        toast(res.ok ? `PTZ sent to ${cam}` : `PTZ error (${res.status})`);
+        const reply = await res.json().catch(() => null);
+        if (res.status === 403) toast('PTZ denied. Check the trusted dashboard address.');
+        else if (res.ok && reply?.ok) toast(`PTZ command accepted for ${cam}`);
+        else toast(reply?.error || `PTZ failed (${res.status})`);
       } catch {
         toast('PTZ request failed');
       }

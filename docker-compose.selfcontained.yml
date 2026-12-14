@@ -22,6 +22,10 @@ services:
       # Route V4/V3/Pan V3 through Wyze WebRTC + AWS TURN (2025/2026 firmware):
       MODEL_OVERRIDES: ${MODEL_OVERRIDES:-HL_CAM4:is_webrtc=true;WYZE_CAKP2JFUS:is_webrtc=true;HL_PAN3:is_webrtc=true;HL_CAM3P:is_webrtc=true;GW_DBD:is_webrtc=true}
       BRIDGE_PORT: "5000"       # engine WebUI + internal API
+      HOST_IP: ${HOST_IP:-127.0.0.1}
+      PAN3_DIRECT_CAMERAS: ${PAN3_DIRECT_CAMERAS:-}
+      PTZ_CONTROLLER_IP: ${PTZ_CONTROLLER_IP:-}
+      PTZ_DASHBOARD_IP: ${PTZ_DASHBOARD_IP:-}
       DASHBOARD_PORT: "8088"    # ONVIF dashboard
       RTSP_PORT: "8555"         # go2rtc RTSP output
       ONVIF_PORT_START: "8001"  # first per-camera ONVIF port

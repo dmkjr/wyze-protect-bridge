@@ -62,7 +62,7 @@ class PtzController:
                 for tok, info in sorted(cam_presets.items())
             ]
 
-    def set_preset(self, cam_name: str, name: str = "", token: str = "") -> str:
+    def set_preset(self, cam_name: str, name: str = "", token: str = "", *, position: tuple[float, float] | None = None) -> str:
         with self._lock:
             cam_presets = self._presets.setdefault(cam_name, {})
             if not token:
@@ -73,7 +73,7 @@ class PtzController:
                         break
                 else:
                     token = "1"
-            pan, tilt = self._positions.get(cam_name, (0.0, 0.0))
+            pan, tilt = position or self._positions.get(cam_name, (0.0, 0.0))
             cam_presets[token] = {
                 "name": name or f"Preset {token}",
                 "pan": round(pan, 3),

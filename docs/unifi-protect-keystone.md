@@ -48,7 +48,13 @@ For tuning vision models (Ollama / local GPU / Apple Silicon) and per-feature sw
 
 ## 4. Using PTZ Controls
 
-Cameras in `PTZ_MODELS` (`HL_PAN2`, `HL_PAN3`, `HL_PAN4`, `HL_PANP`, `WYZECP1_JEF`, `ME_WCO3`) automatically advertise the ONVIF PTZ service (`/onvif/ptz_service`). UniFi Protect exposes pan/tilt controls directly on the camera's live view, which `onvif-bridge` translates into Wyze API actions using your active session token in `config/wyze-bridge.state.json`.
+The bridge advertises PTZ only after the control service returns a valid camera position. The default WebRTC stream on Pan V3 delivers video but cannot drive the motor. A TUTK connection also needs a go2rtc build that implements Wyze position, rotation and stop commands.
+
+For a Pan V3 reachable on a private routed network, set `PAN3_DIRECT_CAMERAS` to the exact comma-separated bridge names and `PTZ_CONTROLLER_IP` to Protect's LAN address. Enable ONVIF authentication where possible. Without it, only the controller IP can send direct ONVIF motor commands. To also allow one trusted workstation to control the camera from the dashboard, set `PTZ_DASHBOARD_IP` to its fixed LAN address and open `http://HOST_IP:DASHBOARD_PORT` directly. The dashboard checks the browser origin and JSON content type. Leave this blank on shared or proxied networks. The bundled helper uses the existing Wyze session to resolve each selected camera by MAC, then opens a separate DTLS motor session. Video stays on WebRTC. Each idle session closes after 30 seconds. The helper reads the camera address from a private pipe.
+
+For an external control bridge instead, set `PTZ_BRIDGE_URL` to a trusted private Wyze bridge running a TUTK session. The control camera must match the video camera by both name and MAC. Leave the variable empty to use the existing Wyze bridge. Verify `GET /api/cameras/<name>/ptz` returns the matching camera, status `ok` and horizontal and vertical coordinates. A 501 means that transport lacks PTZ. Keep the control bridge private and enable ONVIF authentication before enabling motors.
+
+Joystick samples move up to 15 degrees per axis. Stop is forwarded to the controller. The bridge reports motion state as unknown because the position API supplies no motor state. If the startup check fails for all six attempts, correct the control connection and restart the ONVIF service when safe.
 
 ## Troubleshooting
 

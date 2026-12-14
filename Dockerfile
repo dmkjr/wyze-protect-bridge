@@ -55,6 +55,14 @@ RUN CGO_ENABLED=0 GOOS=linux \
     go build -ldflags="-s -w" \
     -o /gwell-proxy ./cmd/gwell-proxy
 
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS motor
+WORKDIR /src
+COPY onvif-bridge/motor/go.mod onvif-bridge/motor/go.sum ./
+RUN go mod download
+COPY onvif-bridge/motor/*.go ./
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -o /wyze-motor .
+
 # ── Stage 3: runtime ────────────────────────────────────────────────────────
 FROM alpine:3.21
 
@@ -65,7 +73,9 @@ RUN apk add --no-cache ca-certificates tzdata ffmpeg python3 && \
 COPY --from=engine-build  /wyze-bridge  /usr/local/bin/wyze-bridge
 COPY --from=engine-build  /gwell-proxy  /usr/local/bin/gwell-proxy
 COPY --from=go2rtc-fetch  /go2rtc       /usr/local/bin/go2rtc
+COPY --from=motor /wyze-motor /app/
 COPY onvif-bridge/*.py /app/
+ENV PTZ_PRESETS_JSON=/config/ptz-presets.json
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh /usr/local/bin/wyze-bridge /usr/local/bin/go2rtc
 
