@@ -1,4 +1,4 @@
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 COPY server.py ui.py ptz.py watchdog.py registry.py events.py wake.py /app/
