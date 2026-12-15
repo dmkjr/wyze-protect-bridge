@@ -78,30 +78,41 @@ class Motor:
 
     def call(self, cmd: dict | None):
         with self.lock:
+            # The camera can drop its idle DTLS session before our helper exits.
+            # Reconnect once for readback only. Never replay a motor command.
+            reuse = self.process is not None and self.process.poll() is None
             try:
-                if self.process is None or self.process.poll() is not None:
-                    self.close()
-                    if time.monotonic() >= self.expires:
-                        self.url = camera_url(self.mac)
-                        self.expires = time.monotonic() + 900
-                    self.process = subprocess.Popen(
-                        [HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL, env={}, bufsize=0,
-                    )
-                    self.process.stdin.write(self.url.encode() + b"\n")
-                p = self.process
-                request = cmd or {"action": "position"}
-                if request == {"action": "move", "direction": "stop"}:
-                    request = {"action": "stop"}
-                p.stdin.write(json.dumps(request).encode() + b"\n")
-                if not select.select([p.stdout], [], [], 8)[0]:
-                    raise TimeoutError
-                result = json.loads(p.stdout.readline(512))
-                if cmd and result is not True:
-                    raise ValueError
-                return result
-            except (KeyError, ValueError, OSError, TypeError, AttributeError,
-                    http.client.HTTPException) as exc:
+                return self._exchange(cmd)
+            except MotorError:
+                if cmd is not None or not reuse:
+                    raise
+                return self._exchange(None)
+
+    def _exchange(self, cmd: dict | None):
+        try:
+            if self.process is None or self.process.poll() is not None:
                 self.close()
-                self.expires = 0
-                raise MotorError("Pan V3 control unavailable") from exc
+                if time.monotonic() >= self.expires:
+                    self.url = camera_url(self.mac)
+                    self.expires = time.monotonic() + 900
+                self.process = subprocess.Popen(
+                    [HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, env={}, bufsize=0,
+                )
+                self.process.stdin.write(self.url.encode() + b"\n")
+            p = self.process
+            request = cmd or {"action": "position"}
+            if request == {"action": "move", "direction": "stop"}:
+                request = {"action": "stop"}
+            p.stdin.write(json.dumps(request).encode() + b"\n")
+            if not select.select([p.stdout], [], [], 8)[0]:
+                raise TimeoutError
+            result = json.loads(p.stdout.readline(512))
+            if cmd and result is not True:
+                raise ValueError
+            return result
+        except (KeyError, ValueError, OSError, TypeError, AttributeError,
+                http.client.HTTPException) as exc:
+            self.close()
+            self.expires = 0
+            raise MotorError("Pan V3 control unavailable") from exc

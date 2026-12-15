@@ -335,6 +335,7 @@ def ptz_request(path: str, command: dict | None = None):
 
 
 PAN3_CAMERAS = {n.strip() for n in os.getenv("PAN3_DIRECT_CAMERAS", "").split(",") if n.strip()}
+PAN3_1080P = {n.strip() for n in os.getenv("PAN3_1080P", "").split(",") if n.strip()}
 PAN3_INVERT_PTZ = {n.strip() for n in os.getenv("PAN3_INVERT_PTZ", "").split(",") if n.strip()}
 PTZ_DASHBOARD_IP = os.getenv("PTZ_DASHBOARD_IP", "")
 PTZ_CONTROLLER = os.getenv("PTZ_CONTROLLER_IP", "")
@@ -412,6 +413,13 @@ def axis(value) -> float:
     return number
 
 
+def camera_resolution(cam):
+    width, height = int(cam.get("width", 1920)), int(cam.get("height", 1080))
+    if cam["name"] in PAN3_1080P and cam["model"] == "HL_PAN3" and (width, height) == (1920, 1440):
+        return 1920, 1080
+    return width, height
+
+
 def ptz_sign(name: str) -> int:
     """Map between view and motor axes. Stored presets stay in motor coordinates."""
     return -1 if name in PAN3_CAMERAS and name in PAN3_INVERT_PTZ else 1
@@ -425,13 +433,97 @@ def view_presets(name: str) -> list[dict]:
     ]
 
 
+_PTZ_PENDING: dict[str, threading.Event] = {}
+_PTZ_GUARD = threading.Lock()
+
+
+def replace_motion(name: str) -> threading.Event:
+    """Cancel any older sample before waiting on the camera's I/O lock."""
+    current = threading.Event()
+    with _PTZ_GUARD:
+        previous = _PTZ_PENDING.get(name)
+        if previous is not None:
+            previous.set()
+        _PTZ_PENDING[name] = current
+    return current
+
+
+def joystick_step(cam, x, y, cancelled, deadline):
+    name = cam["name"]
+    path = ptz_path(cam)
+    h, v = position(path, name)
+    if cancelled.is_set() or time.monotonic() >= deadline:
+        return False
+    sign = ptz_sign(name)
+    # A light joystick deflection must still produce a nonzero motor step.
+    def step(value):
+        return int(math.copysign(max(1, round(6 * abs(value))), value)) if value else 0
+
+    target_h = max(0, min(359, h - sign * step(x)))
+    target_v = max(0, min(180, v - sign * step(y)))
+    if (h, v) == (target_h, target_v):
+        return False
+    ptz_call(path, name, {"action": "goto", "horizontal": target_h, "vertical": target_v})
+    return True
+
+
+def repeat_joystick(cam, x, y, cancelled, deadline, lock):
+    # The camera receives bounded positions only, never an open-ended motor run.
+    for _ in range(3):
+        if cancelled.wait(0.32) or time.monotonic() >= deadline:
+            return
+        with lock:
+            if cancelled.is_set() or time.monotonic() >= deadline:
+                return
+            try:
+                if not joystick_step(cam, x, y, cancelled, deadline):
+                    return
+            except PTZError:
+                print("[ptz] Stopped joystick repeat after motor error", flush=True)
+                return
+
+
+def continuous_move(cam, pan, tilt, timeout):
+    x, y = axis(pan), axis(tilt)
+    name = cam["name"]
+    if name not in PAN3_CAMERAS or not (x or y):
+        send_wyze_ptz(cam, x, y)
+        return
+    duration = 1.5
+    if timeout:
+        timeout = timeout.strip()
+        if not timeout.startswith("PT") or not timeout.endswith("S"):
+            raise PTZError("Invalid PTZ timeout")
+        try:
+            seconds = float(timeout[2:-1])
+        except ValueError as exc:
+            raise PTZError("Invalid PTZ timeout") from exc
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise PTZError("Invalid PTZ timeout")
+        duration = min(duration, seconds)
+    cancelled = replace_motion(name)
+    lock = PTZ_LOCKS.setdefault(name, threading.Lock())
+    with lock:
+        if cancelled.is_set():
+            return
+        # Time the repeat window from the first command. A cold connection can
+        # take longer. The cancellation check after position() still honors Stop.
+        if joystick_step(cam, x, y, cancelled, math.inf):
+            deadline = time.monotonic() + duration
+            threading.Thread(target=repeat_joystick, args=(cam, x, y, cancelled, deadline, lock),
+                             daemon=True).start()
+
+
 def send_wyze_ptz(cam: dict, pan, tilt, home: bool = False) -> None:
+    direct = cam["name"] in PAN3_CAMERAS
+    cancelled = replace_motion(cam["name"]) if direct else None
     lock = PTZ_LOCKS.setdefault(cam["name"], threading.Lock())
     stopping = not home and not axis(pan) and not axis(tilt)
     if not lock.acquire(timeout=7 if stopping else 0):
         raise PTZError("PTZ busy")
     try:
-        _move(cam, pan, tilt, home)
+        if cancelled is None or not cancelled.is_set():
+            _move(cam, pan, tilt, home)
     finally:
         lock.release()
 
@@ -458,7 +550,11 @@ def _move(cam: dict, pan, tilt, home: bool) -> None:
 def absolute_move(cam, x, y):
     sign = ptz_sign(cam["name"])
     h, v = round((1 - sign * axis(x)) * 359 / 2), round((1 - sign * axis(y)) * 90)
-    ptz_call(ptz_path(cam), cam["name"], {"action": "goto", "horizontal": h, "vertical": v})
+    name = cam["name"]
+    cancelled = replace_motion(name)
+    with PTZ_LOCKS.setdefault(name, threading.Lock()):
+        if not cancelled.is_set():
+            ptz_call(ptz_path(cam), name, {"action": "goto", "horizontal": h, "vertical": v})
 
 
 def goto_preset(cam, token):
@@ -502,8 +598,7 @@ def build_soap_response(
     model = xml_escape(cam["model"])
     fw = xml_escape(cam.get("fw", "1.0.0"))
     port = int(cam["port"])
-    w = int(cam.get("width", 1920))
-    h = int(cam.get("height", 1080))
+    w, h = camera_resolution(cam)
     ptz = bool(cam.get("ptz", False))
     base_url = f"http://{HOST_IP}:{port}"
     snap_url = f"{base_url}/snapshot"
@@ -812,7 +907,11 @@ def build_soap_response(
                     return ptz_fault("Optical zoom unavailable on this camera")
                 if pt is None:
                     return ptz_fault("Missing pan/tilt vector")
-                send_wyze_ptz(cam, pt.get("x", "0"), pt.get("y", "0"))
+                if action == "ContinuousMove":
+                    continuous_move(cam, pt.get("x", "0"), pt.get("y", "0"),
+                                    root.findtext(".//{*}Timeout"))
+                else:
+                    send_wyze_ptz(cam, pt.get("x", "0"), pt.get("y", "0"))
             else:
                 send_wyze_ptz(cam, 0, 0, action == "GotoHomePosition")
             return f"<tptz:{action}Response/>"
@@ -1006,6 +1105,14 @@ def make_handler(cam: dict[str, Any]):
                 self.send_error(403, "PTZ access denied")
                 return
             response = build_soap_response(cam, action, root, req_path=self.path)
+            if response.startswith("<s:Fault>") and action in (
+                "ContinuousMove", "RelativeMove", "AbsoluteMove", "Stop", "GetStatus", "GotoPreset"
+            ):
+                # Log only fixed action and reason categories, never SOAP data or credentials.
+                reason = next((label for label in ("PTZ busy", "Optical zoom unavailable",
+                               "Unknown preset", "Invalid PTZ vector", "Pan V3 control unavailable")
+                               if label in response), "other")
+                print(f"[ptz] port {port} {action} fault: {reason}", flush=True)
             out = soap_wrap(response)
             self.send_response(500 if response.startswith("<s:Fault>") else 200)
             self.send_header("Content-Type", "application/soap+xml; charset=utf-8")
@@ -1180,8 +1287,8 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     "model": c["model"],
                     "fw": c.get("fw", "1.0.0"),
                     "port": int(c["port"]),
-                    "width": int(c.get("width", 1920)),
-                    "height": int(c.get("height", 1080)),
+                    "width": camera_resolution(c)[0],
+                    "height": camera_resolution(c)[1],
                     "ptz": bool(c.get("ptz", False)),
                     "directPtz": c["name"] in PAN3_CAMERAS,
                     "wakeable": bool(c.get("wakeable") or c.get("model") in WAKE_MODELS),

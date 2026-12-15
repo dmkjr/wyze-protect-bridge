@@ -29,6 +29,7 @@ class TransportTest(unittest.TestCase):
                 motor.side_effect = [{"horizontal": 350, "vertical": 101}, True]
                 server.send_wyze_ptz(SAMPLE_CAM, x, y)
                 motor.assert_called_with({"action": "goto", "horizontal": h, "vertical": v})
+        self.enterContext(patch.object(server.threading, "Thread"))
         for action, field in [("ContinuousMove", "Velocity"), ("RelativeMove", "Translation")]:
             motor.side_effect = [POS["position"], True]
             root = ET.fromstring(
@@ -36,8 +37,73 @@ class TransportTest(unittest.TestCase):
                 f'<tt:PanTilt x="-1" y="1"/></{field}></{action}>'
             )
             self.assertIn(action + "Response", server.build_soap_response(SAMPLE_CAM, action, root))
-            motor.assert_called_with({"action": "goto", "horizontal": 165, "vertical": 105})
+            step = 6 if action == "ContinuousMove" else 15
+            motor.assert_called_with({"action": "goto", "horizontal": 180-step, "vertical": 90+step})
         self.request.assert_not_called()
+
+    def test_measured_pan3_resolution_is_opt_in(self):
+        with patch.object(server, "PAN3_1080P", {SAMPLE_CAM["name"]}):
+            profiles = server.build_soap_response(SAMPLE_CAM, "GetProfiles")
+            self.assertIn("<tt:Height>1080</tt:Height>", profiles)
+            self.assertEqual(server.camera_resolution(dict(SAMPLE_CAM, name="other")), (1920, 1440))
+            self.assertEqual(server.camera_resolution(dict(SAMPLE_CAM, model="HL_CAM4")), (1920, 1440))
+
+    def test_stop_during_position_read_prevents_late_move(self):
+        motor = self.invert_direct_camera()
+        def cancel(cmd):
+            self.assertIsNone(cmd)
+            server.replace_motion(SAMPLE_CAM["name"])
+            return POS["position"]
+        motor.side_effect = cancel
+        server.continuous_move(SAMPLE_CAM, 1, 0, None)
+        motor.assert_called_once_with(None)
+
+    def test_direct_tap_and_stop_cancel_repeats(self):
+        motor = self.invert_direct_camera()
+        motor.side_effect = [POS["position"], True, True]
+        with patch.object(server.threading, "Thread") as thread:
+            server.continuous_move(SAMPLE_CAM, -0.01, 0, "PT1S")
+        motor.assert_called_with({"action": "goto", "horizontal": 179, "vertical": 90})
+        server.send_wyze_ptz(SAMPLE_CAM, 0, 0)
+        server.repeat_joystick(*thread.call_args.kwargs["args"])
+        motor.assert_called_with({"action": "move", "direction": "stop"})
+        self.assertEqual(motor.call_count, 3)
+
+    def test_direct_hold_bounded_and_superseded(self):
+        motor = self.invert_direct_camera()
+        motor.side_effect = [POS["position"], True] * 5
+        with patch.object(server.threading, "Thread") as thread:
+            server.continuous_move(SAMPLE_CAM, -1, 0, None)
+            old = thread.call_args.kwargs["args"]
+            server.continuous_move(SAMPLE_CAM, 1, 0, None)
+            latest = thread.call_args.kwargs["args"]
+        server.repeat_joystick(*old)
+        self.assertEqual(motor.call_count, 4)
+        with patch.object(latest[3], "wait", return_value=False):
+            server.repeat_joystick(*latest)
+        self.assertEqual(motor.call_count, 10)
+        motor.assert_called_with({"action": "goto", "horizontal": 186, "vertical": 90})
+
+    def test_invalid_timeout_and_limit(self):
+        motor = self.invert_direct_camera()
+        for timeout in ["PT0S", "PTNaNS", "invalid"]:
+            with self.assertRaises(server.PTZError):
+                server.continuous_move(SAMPLE_CAM, 1, 0, timeout)
+        motor.assert_not_called()
+        motor.return_value = {"horizontal": 359, "vertical": 90}
+        server.continuous_move(SAMPLE_CAM, 1, 0, None)
+        motor.assert_called_once_with(None)
+
+    def test_idle_reconnect_never_replays_writes(self):
+        import pan3
+        m = pan3.Motor("AA11BB22CC33")
+        with patch.object(m, "process") as proc, patch.object(m, "_exchange") as exchange:
+            proc.poll.return_value = None
+            exchange.side_effect = [pan3.MotorError(), POS["position"], pan3.MotorError()]
+            self.assertEqual(m.call(None), POS["position"])
+            with self.assertRaises(pan3.MotorError):
+                m.call({"action": "home"})
+            self.assertEqual(exchange.call_count, 3)
 
     def test_inversion_preserves_presets_and_maps_absolute_status(self):
         motor = self.invert_direct_camera()

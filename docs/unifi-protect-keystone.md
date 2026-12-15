@@ -56,7 +56,9 @@ For an external control bridge instead, set `PTZ_BRIDGE_URL` to a trusted privat
 
 If both directions are reversed in the video, add that camera’s exact bridge name to `PAN3_INVERT_PTZ` (comma-separated). This affects only cameras also listed in `PAN3_DIRECT_CAMERAS`. The dashboard and ONVIF use the same corrected axes. Saved presets keep their physical targets.
 
-Joystick samples move up to 15 degrees per axis. Stop is forwarded to the controller. The bridge reports motion state as unknown because the position API supplies no motor state. If the startup check fails for all six attempts, correct the control connection and restart the ONVIF service when safe.
+Use `PAN3_1080P` for comma-separated Pan V3 names whose RTSP stream has been measured at 1920×1080. This corrects the ONVIF and dashboard metadata without transcoding. If a relay loses its video header on reconnect, test go2rtc video-only preload for the affected stream and check that the producer stays connected through a relay restart.
+
+Direct Pan V3 ONVIF joystick commands move up to six degrees per axis per step. A held direction repeats at most three times over 1.5 seconds unless renewed. A newer direction or Stop cancels pending steps. Relative moves and dashboard taps remain single steps of up to 15 degrees per axis. Stop is forwarded to the controller. The bridge reports motion state as unknown because the position API supplies no motor state. If the startup check fails for all six attempts, correct the control connection and restart the ONVIF service when safe.
 
 ## Troubleshooting
 
