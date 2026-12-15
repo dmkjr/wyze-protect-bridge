@@ -7,6 +7,8 @@ This guide walks through adopting your Wyze cameras into **UniFi Protect** via O
 1. Open UniFi Protect → **Settings** → **System** → **Advanced**.
 2. Enable **Discover Third-Party Cameras**.
 
+When Protect combines different cameras on a shared address, set `PTZ_CONTROLLER_IP` to the console address and `PROTECT_DISCOVERY_CAMERA` to the exact bridge name of its adopted camera. Only that camera is advertised to that console. An unknown name sends no matches. Other clients and direct ONVIF ports are unchanged. Use distinct addresses when adopting more cameras on a console that merges ports. Verify the camera type, port, video profile and PTZ capability together after discovery.
+
 ## 2. Adopt Your Wyze Cameras
 
 With `WS_DISCOVERY=true` (enabled by default), each camera exposed by `onvif-bridge` responds to UniFi Protect's multicast ONVIF probes on `239.255.255.250:3702`.

@@ -339,6 +339,7 @@ PAN3_1080P = {n.strip() for n in os.getenv("PAN3_1080P", "").split(",") if n.str
 PAN3_INVERT_PTZ = {n.strip() for n in os.getenv("PAN3_INVERT_PTZ", "").split(",") if n.strip()}
 PTZ_DASHBOARD_IP = os.getenv("PTZ_DASHBOARD_IP", "")
 PTZ_CONTROLLER = os.getenv("PTZ_CONTROLLER_IP", "")
+PROTECT_DISCOVERY_CAMERA = os.getenv("PROTECT_DISCOVERY_CAMERA", "").strip()
 MOTORS: dict[str, Motor] = {}
 PTZ_LOCKS: dict[str, threading.Lock] = {}
 
@@ -1150,6 +1151,14 @@ def build_probe_match(cam: dict[str, Any], msg_id: str) -> bytes:
     ).encode("utf-8")
 
 
+def discovery_targets(cameras, source):
+    """A Protect console can combine different ONVIF ports on the same host."""
+    if not PROTECT_DISCOVERY_CAMERA or source != PTZ_CONTROLLER:
+        return cameras
+    matches = [cam for cam in cameras if cam["name"] == PROTECT_DISCOVERY_CAMERA]
+    return matches if len(matches) == 1 else []
+
+
 def ws_discovery_loop(cameras: list[dict[str, Any]] | None = None) -> None:
     """Respond to ONVIF WS-Discovery probes on 239.255.255.250:3702."""
     try:
@@ -1182,7 +1191,7 @@ def ws_discovery_loop(cameras: list[dict[str, Any]] | None = None) -> None:
             if not msg_id:
                 continue
             active_cams = REGISTRY.enabled_cameras() if cameras is None else cameras
-            for cam in active_cams:
+            for cam in discovery_targets(active_cams, addr[0]):
                 sock.sendto(build_probe_match(cam, msg_id), addr)
         except Exception as ex:
             print(f"[ws-discovery] error: {ex}", flush=True)
@@ -1207,7 +1216,10 @@ def start_onvif_listener(cam: dict[str, Any]) -> bool:
             return False
         _ACTIVE_LISTENERS[name] = srv
         if cam.get("ptz"):
-            cam["ptz"] = False
+            # Direct Pan V3 support is a hardware capability. A transient cold
+            # motor session must not cause Protect to cache a video-only profile.
+            cam["ptz"] = bool(name in PAN3_CAMERAS and cam.get("model") == "HL_PAN3"
+                              and cam.get("mac"))
             threading.Thread(target=probe_ptz, args=(cam,), daemon=True).start()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(
@@ -1592,7 +1604,8 @@ def probe_ptz(cam: dict) -> None:
             position(ptz_path(cam), cam["name"])
         except PTZError as exc:
             if attempt == 5:
-                print(f"[ptz] Disabled on port {cam['port']}: {exc}", flush=True)
+                state = "Motor unavailable" if cam.get("ptz") else "Disabled"
+                print(f"[ptz] {state} on port {cam['port']}: {exc}", flush=True)
                 return
             time.sleep(5)
         else:
@@ -1665,9 +1678,6 @@ def main() -> None:
     if TELEMETRY_ENABLED and TELEMETRY_URL:
         threading.Thread(target=telemetry_loop, args=(len(all_cams),), daemon=True).start()
 
-    if WS_DISCOVERY_ENABLED:
-        threading.Thread(target=ws_discovery_loop, daemon=True).start()
-
     if DASHBOARD_PORT > 0:
         ui_srv = ThreadedTCPServer(("0.0.0.0", DASHBOARD_PORT), make_dashboard_handler())
         threading.Thread(target=ui_srv.serve_forever, daemon=True).start()
@@ -1677,6 +1687,9 @@ def main() -> None:
     WATCHDOG.ensure_protect_streams([c["name"] for c in enabled_cams])
     for cam in enabled_cams:
         start_onvif_listener(cam)
+
+    if WS_DISCOVERY_ENABLED:
+        threading.Thread(target=ws_discovery_loop, daemon=True).start()
 
     while True:
         time.sleep(60)

@@ -183,6 +183,39 @@ class TransportTest(unittest.TestCase):
 
     real_request = staticmethod(server.ptz_request)
 
+    def test_protect_discovery_is_scoped_and_unambiguous(self):
+        fleet = [dict(SAMPLE_CAM, name="other", port=8001), SAMPLE_CAM]
+        controller = "192.0.2.1"
+        with patch.object(server, "PTZ_CONTROLLER", controller), patch.object(
+            server, "PROTECT_DISCOVERY_CAMERA", SAMPLE_CAM["name"]
+        ):
+            self.assertEqual(server.discovery_targets(fleet, controller), [SAMPLE_CAM])
+            self.assertEqual(server.discovery_targets(fleet, "192.0.2.2"), fleet)
+            self.assertEqual(server.discovery_targets(fleet[:1], controller), [])
+            self.assertEqual(server.discovery_targets(fleet + [SAMPLE_CAM], controller), [])
+        with patch.object(server, "PROTECT_DISCOVERY_CAMERA", ""):
+            self.assertEqual(server.discovery_targets(fleet, controller), fleet)
+
+    def test_direct_ptz_advertised_before_motor_is_ready(self):
+        cam = dict(SAMPLE_CAM, ptz=True)
+        with patch.dict(server._ACTIVE_LISTENERS, {}, clear=True), patch.object(
+            server, "ThreadedTCPServer"
+        ), patch.object(server.threading, "Thread"), patch.object(
+            server, "PAN3_CAMERAS", {cam["name"]}
+        ):
+            self.assertTrue(server.start_onvif_listener(cam))
+            self.assertIn("PTZConfiguration", server.build_soap_response(cam, "GetProfiles"))
+            self.assertIn("/onvif/ptz_service", server.build_soap_response(cam, "GetCapabilities"))
+            with patch.object(server, "position", side_effect=server.PTZError("offline")), patch.object(
+                server.time, "sleep"
+            ):
+                server.probe_ptz(cam)
+                self.assertTrue(cam["ptz"])
+                self.assertIn("Fault", server.build_soap_response(cam, "GetStatus"))
+            other = dict(cam, name="other", port=8003)
+            self.assertTrue(server.start_onvif_listener(other))
+            self.assertFalse(other["ptz"])
+
     def test_probe_requires_valid_position(self):
         cam = dict(SAMPLE_CAM, ptz=False)
         self.request.return_value = OK
