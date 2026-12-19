@@ -90,40 +90,51 @@ def check_keystone_status() -> dict[str, Any]:
     if not KEYSTONE_URL:
         return {"configured": False, "url": "", "reachable": False, "ai_port_slot_limit": 10}
     now = time.monotonic()
-    if (now - float(_KEYSTONE_CACHE["ts"])) > 30.0:
+    try:
+        parts = urllib.parse.urlsplit(KEYSTONE_URL)
+        hostname = parts.hostname if parts.scheme in ("http", "https") else ""
+    except ValueError:
+        hostname = ""
+    if not hostname:
+        return {"configured": True, "url": "", "reachable": False, "ai_port_slot_limit": 10}
+    if not _KEYSTONE_CACHE["ts"] or now - float(_KEYSTONE_CACHE["ts"]) > 30.0:
         reachable = False
         try:
             with urllib.request.urlopen(KEYSTONE_URL, timeout=2) as r:
-                reachable = r.status < 500
+                reachable = 200 <= r.status < 300
         except urllib.error.HTTPError as he:
-            reachable = he.code < 500
+            he.close()
+            reachable = False
         except Exception:
             reachable = False
         _KEYSTONE_CACHE["ts"] = now
         _KEYSTONE_CACHE["reachable"] = reachable
     return {
         "configured": True,
-        "url": KEYSTONE_URL,
+        "url": hostname,
         "reachable": bool(_KEYSTONE_CACHE["reachable"]),
         "ai_port_slot_limit": 10,
     }
 
 
-def compute_keystone_readiness(cam: dict[str, Any], health: dict[str, Any]) -> dict[str, Any]:
+def compute_keystone_readiness(cam: dict[str, Any], health: dict[str, Any], endpoint=None) -> dict[str, Any]:
     """Compute per-camera Keystone AI Port readiness checks."""
     onvif_enabled = bool(cam.get("enabled", True))
     audio_aac = bool(PROTECT_AUDIO_AAC)
     events_on = bool(ONVIF_EVENTS_ENABLED)
-    not_stalled = not bool(health.get("stalled", False))
+    streaming = health.get("relay_state", health.get("state")) == "streaming"
+    healthy = streaming and not health.get("stalled") and health.get("state") == "streaming"
     checks = {
         "onvif_enabled": onvif_enabled,
         "audio_aac": audio_aac,
         "events_enabled": events_on,
-        "stream_healthy": not_stalled,
+        "stream_healthy": healthy,
     }
+    if endpoint and endpoint.get("configured"):
+        checks["keystone_reachable"] = bool(endpoint.get("reachable"))
     score = sum(1 for v in checks.values() if v)
     return {
-        "ready": onvif_enabled and audio_aac and not_stalled,
+        "ready": all(checks.values()),
         "score": score,
         "max_score": len(checks),
         "checks": checks,
@@ -146,14 +157,19 @@ def get_combined_health(cam_name: str) -> dict[str, Any]:
         return base
     derived = WATCHDOG.get_metrics(f"{cam_name}_protect")
     merged = dict(base)
+    merged["relay_state"] = derived["state"]
+    if derived["stalled"]:
+        merged.update(state="stalled", stalled=True)
+    if derived["state"] == "streaming":
+        merged["bitrate_kbps"] = derived["bitrate_kbps"]
+    if derived["state"] == "unknown":
+        merged["state"] = "unknown"
     merged["protect_connected"] = bool(
         base.get("protect_connected") or derived.get("protect_connected")
     )
     merged["consumers"] = max(
         int(base.get("consumers") or 0), int(derived.get("consumers") or 0)
     )
-    if merged.get("state") == "idle" and derived.get("state") not in (None, "idle"):
-        merged["state"] = derived["state"]
     return merged
 
 MAX_BODY_BYTES = 64 * 1024
@@ -449,7 +465,7 @@ def replace_motion(name: str) -> threading.Event:
     return current
 
 
-def joystick_step(cam, x, y, cancelled, deadline):
+def joystick_step(cam, x, y, cancelled, deadline, *, initial=False):
     name = cam["name"]
     path = ptz_path(cam)
     h, v = position(path, name)
@@ -460,7 +476,12 @@ def joystick_step(cam, x, y, cancelled, deadline):
     def step(value):
         return int(math.copysign(max(1, round(6 * abs(value))), value)) if value else 0
 
-    target_h = max(0, min(359, h - sign * step(x)))
+    # Short Protect pans below six degrees can be acknowledged without visible
+    # movement. Boost only the first normal press, keeping fine input and repeats.
+    pan_step = step(x)
+    if initial and abs(x) >= 0.25:
+        pan_step = 6 if x > 0 else -6
+    target_h = max(0, min(359, h - sign * pan_step))
     target_v = max(0, min(180, v - sign * step(y)))
     if (h, v) == (target_h, target_v):
         return False
@@ -509,7 +530,7 @@ def continuous_move(cam, pan, tilt, timeout):
             return
         # Time the repeat window from the first command. A cold connection can
         # take longer. The cancellation check after position() still honors Stop.
-        if joystick_step(cam, x, y, cancelled, math.inf):
+        if joystick_step(cam, x, y, cancelled, math.inf, initial=True):
             deadline = time.monotonic() + duration
             threading.Thread(target=repeat_joystick, args=(cam, x, y, cancelled, deadline, lock),
                              daemon=True).start()
@@ -517,19 +538,23 @@ def continuous_move(cam, pan, tilt, timeout):
 
 def send_wyze_ptz(cam: dict, pan, tilt, home: bool = False) -> None:
     direct = cam["name"] in PAN3_CAMERAS
-    cancelled = replace_motion(cam["name"]) if direct else None
     lock = PTZ_LOCKS.setdefault(cam["name"], threading.Lock())
     stopping = not home and not axis(pan) and not axis(tilt)
+    # Stop must cancel an in-flight position read before waiting for the motor.
+    # A rejected busy click must never cancel the Stop waiting behind that read.
+    cancelled = replace_motion(cam["name"]) if direct and stopping else None
     if not lock.acquire(timeout=7 if stopping else 0):
         raise PTZError("PTZ busy")
     try:
+        if direct and not stopping:
+            cancelled = replace_motion(cam["name"])
         if cancelled is None or not cancelled.is_set():
-            _move(cam, pan, tilt, home)
+            _move(cam, pan, tilt, home, cancelled)
     finally:
         lock.release()
 
 
-def _move(cam: dict, pan, tilt, home: bool) -> None:
+def _move(cam: dict, pan, tilt, home: bool, cancelled=None) -> None:
     x, y = axis(pan), axis(tilt)
     path = ptz_path(cam)
     if home:
@@ -545,7 +570,8 @@ def _move(cam: dict, pan, tilt, home: bool) -> None:
             "horizontal": max(0, min(359, h - sign * round(15 * x))),
             "vertical": max(0, min(180, v - sign * round(15 * y))),
         }
-    ptz_call(path, cam["name"], command)
+    if cancelled is None or not cancelled.is_set():
+        ptz_call(path, cam["name"], command)
 
 
 def absolute_move(cam, x, y):
@@ -1288,7 +1314,7 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
             "audio_aac": PROTECT_AUDIO_AAC,
             "substream": PROTECT_SUBSTREAM,
             "two_way_audio": PROTECT_TWO_WAY_AUDIO,
-            "keystone": check_keystone_status(),
+            "keystone": (endpoint := check_keystone_status()),
             "onvif_user": ONVIF_USER,
             "onvif_pass_hint": "(set via ONVIF_PASS env var)",
             "cameras": [
@@ -1308,7 +1334,7 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     "presets": view_presets(c["name"]) if c.get("ptz") else [],
                     "health": (h := get_combined_health(c["name"])),
                     "events": EVENTS.get_camera_event_status(c["name"]),
-                    "keystone": compute_keystone_readiness(c, h),
+                    "keystone": compute_keystone_readiness(c, h, endpoint),
                     "rtsp": get_rtsp_uri(c["name"]),
                 }
                 for c in cur_cams
@@ -1446,8 +1472,12 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     self.send_error(401, "Unauthorized")
                     return
                 cam_name = path.removeprefix("/api/restart-stream/").strip("/")
-                if not _find_cam(cam_name):
+                cam = _find_cam(cam_name)
+                if not cam:
                     self.send_error(404, "Unknown camera")
+                    return
+                if not dashboard_motor_access(cam, self.client_address[0], self.headers):
+                    self.send_error(403, "Stream reset denied")
                     return
                 res = WATCHDOG.reset_stream(cam_name)
                 body = json.dumps(res).encode("utf-8")

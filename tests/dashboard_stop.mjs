@@ -1,0 +1,35 @@
+// Run with node --test tests/dashboard_stop.mjs. No browser or camera required.
+import { readFileSync } from 'node:fs';
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { Script, runInNewContext } from 'node:vm';
+
+const ui = readFileSync(new URL('../onvif-bridge/ui.py', import.meta.url), 'utf8');
+for (const [, script] of ui.matchAll(/<script>([\s\S]*?)<\/script>/g)) new Script(script);
+
+for (const action of ['move', 'home', 'preset']) {
+  test('Stop immediately interrupts ' + action + ' and drains stale clicks', async () => {
+    const calls = [];
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const ctx = {
+      document: { hidden: true, getElementById: () => ({ addEventListener() {} }) },
+      performance, preparePtz() {}, toast() {}, setTimeout: fn => fn(),
+      async fetch(url, options) {
+        calls.push(JSON.parse(options.body));
+        if (calls.length === 1) await pending;
+        return { ok: true, json: async () => ({ok: true}) };
+      }
+    };
+    runInNewContext(ui.slice(ui.indexOf('const ptzBusy'), ui.indexOf('async function restartStream')), ctx);
+    const move = ctx.sendPtz('test', 1, 0, action === 'home', action === 'preset' ? '1' : '');
+    await ctx.sendPtz('test', -1, 0);
+    await ctx.sendPtz('test', 0, 0);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], {pan: 0, tilt: 0, home: false, preset: ''});
+    ctx.document.hidden = false;
+    release();
+    await move;
+    assert.equal(calls.length, 2);
+  });
+}

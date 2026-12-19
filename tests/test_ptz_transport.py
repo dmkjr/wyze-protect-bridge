@@ -58,6 +58,39 @@ class TransportTest(unittest.TestCase):
         server.continuous_move(SAMPLE_CAM, 1, 0, None)
         motor.assert_called_once_with(None)
 
+    def test_first_pan_step_clears_deadband_and_repeats_keep_speed(self):
+        motor = self.invert_direct_camera()
+        motor.side_effect = [POS["position"], True] * 5
+        with patch.object(server.threading, "Thread") as thread:
+            server.continuous_move(SAMPLE_CAM, .5, 0, None)
+            motor.assert_called_with({"action": "goto", "horizontal": 186, "vertical": 90})
+            args = thread.call_args.kwargs["args"]
+            with patch.object(args[3], "wait", return_value=False):
+                server.repeat_joystick(*args)
+            motor.assert_called_with({"action": "goto", "horizontal": 183, "vertical": 90})
+            server.continuous_move(SAMPLE_CAM, -.75, .5, None)
+            motor.assert_called_with({"action": "goto", "horizontal": 174, "vertical": 93})
+
+    def test_dashboard_motion_cancelled_during_position_read(self):
+        motor = self.invert_direct_camera()
+
+        def cancel(cmd):
+            server.replace_motion(SAMPLE_CAM["name"])
+            return POS["position"]
+
+        motor.side_effect = cancel
+        server.send_wyze_ptz(SAMPLE_CAM, .5, 0)
+        motor.assert_called_once_with(None)
+
+    def test_busy_dashboard_move_cannot_supersede_pending_stop(self):
+        self.invert_direct_camera()
+        name = SAMPLE_CAM["name"]
+        pending = server.replace_motion(name)
+        with server.PTZ_LOCKS.setdefault(name, server.threading.Lock()):
+            with self.assertRaises(server.PTZError):
+                server.send_wyze_ptz(SAMPLE_CAM, .5, 0)
+        self.assertFalse(pending.is_set())
+
     def test_direct_tap_and_stop_cancel_repeats(self):
         motor = self.invert_direct_camera()
         motor.side_effect = [POS["position"], True, True]
@@ -258,9 +291,9 @@ class TransportTest(unittest.TestCase):
             call = self.enterContext(patch.object(server.Motor, "call", return_value=POS["position"]))
             base = f"http://127.0.0.1:{port}"
 
-            def post(data, origin=base):
+            def post(data, origin=base, route="ptz"):
                 req = urllib.request.Request(
-                    base + "/api/ptz/" + cam["name"], data=json.dumps(data).encode(),
+                    base + "/api/" + route + "/" + cam["name"], data=json.dumps(data).encode(),
                     headers={"Content-Type": "application/json", "Origin": origin},
                 )
                 with urllib.request.urlopen(req, timeout=3) as result:
@@ -278,6 +311,13 @@ class TransportTest(unittest.TestCase):
                 call.assert_not_called()
                 self.assertEqual(post({"prepare": True}), {"ok": True})
                 call.assert_called_once_with(None)
+                with patch.object(server.WATCHDOG, "reset_stream", return_value={"ok": True}) as reset:
+                    with self.assertRaises(HTTPError) as blocked:
+                        post({}, "http://example.invalid", "restart-stream")
+                    self.assertEqual(blocked.exception.code, 403)
+                    reset.assert_not_called()
+                    self.assertEqual(post({}, route="restart-stream"), {"ok": True})
+                    reset.assert_called_once_with(cam["name"])
                 self.request.assert_not_called()
             finally:
                 http.shutdown()

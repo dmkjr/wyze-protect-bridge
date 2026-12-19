@@ -67,3 +67,11 @@ Direct Pan V3 ONVIF joystick commands move up to six degrees per axis per step. 
 - **Black video screen in Protect:** Verify `rtsp://<HOST_IP>:8555/<cam>?video=h264` is reachable and that `wyze-bridge` shows the camera streaming at `http://<HOST_IP>:5000`. If a WebRTC camera stalls, restart `go2rtc` via `curl -X POST http://<HOST_IP>:1984/api/restart`.
 - **Port 8554 already in use (Home Assistant co-location):** Keep `RTSP_PORT=8555` in `.env`. The `onvif-bridge` RTSP guard automatically updates `go2rtc.yaml` and restarts `go2rtc` if it ever resets to `:8554`.
 - **Remote cameras not streaming:** Confirm `wyze-bridge` is using `:edge` (or newer) so `/internal/wyze/webrtc/<cam>` returns `"urls"` (plural) for AWS TURN servers.
+
+### Checking video and motor health
+
+The dashboard checks the camera stream and its AAC relay separately. For a camera paired with a Keystone AI Port, look at both `health.state` and `health.relay_state` in the dashboard status. A healthy camera can have a stalled relay. An idle relay can also mean there is no viewer or recorder attached. A failed poll reports unknown status. The relay badge requires active streams, ONVIF, AAC and events, plus a successful HTTP check when you configure a Keystone endpoint. Point that check at a health URL that returns a 2xx response. Verify recording playback, face matches and historical processing in Protect separately.
+
+Stream refresh uses the original single source only when the watchdog has observed it. If it has seen only a temporary signaling address or multiple sources, it leaves the registration alone. Check the source configuration before retrying. Direct Pan V3 dashboard refresh uses the same access checks as motor control.
+
+For a Pan V3, test short arrow presses and holds separately. A normal Protect pan starts with a six-degree target step, bounded by travel limits. Fine input below a quarter of full speed and subsequent steps remain proportional. Use Stop on the bridge pad to cancel pending movement. Confirm actual movement and continuous recording in playback after each test.

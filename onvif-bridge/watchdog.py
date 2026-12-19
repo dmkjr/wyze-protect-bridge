@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -41,6 +42,7 @@ class StreamWatchdog:
         self._stall_counts: dict[str, int] = {}
         self._reset_counts: dict[str, int] = {}
         self._last_reset_at: dict[str, float] = {}
+        self._resetting: set[str] = set()
         self._producer_urls: dict[str, str] = {}
 
     def get_metrics(self, cam_name: str) -> dict[str, Any]:
@@ -91,32 +93,31 @@ class StreamWatchdog:
         return False
 
     def reset_stream(self, cam_name: str) -> dict[str, Any]:
-        """Bounce a single stream in go2rtc without restarting other healthy cameras."""
-        src_url = self._producer_urls.get(cam_name, "")
+        """Replace a known single source without deleting the working registration."""
+        with self._lock:
+            src = self._producer_urls.get(cam_name)
+            if not src or cam_name in self._resetting:
+                return {"ok": False, "camera": cam_name, "error": "Source unknown or reset pending"}
+            self._resetting.add(cam_name)
+            self._last_reset_at[cam_name] = time.monotonic()
         try:
-            del_req = urllib.request.Request(
-                f"{self.go2rtc_url}/api/streams?src={urllib.parse.quote(cam_name)}",
-                method="DELETE",
-            )
-            urllib.request.urlopen(del_req, timeout=5).read()
-            if src_url:
-                put_url = (
-                    f"{self.go2rtc_url}/api/streams"
-                    f"?name={urllib.parse.quote(cam_name)}"
-                    f"&src={urllib.parse.quote(src_url, safe='')}"
-                )
-                put_req = urllib.request.Request(put_url, method="PUT")
-                urllib.request.urlopen(put_req, timeout=5).read()
+            query = urllib.parse.urlencode({"name": cam_name, "src": src})
+            request = urllib.request.Request(f"{self.go2rtc_url}/api/streams?{query}", method="PUT")
+            with urllib.request.urlopen(request, timeout=5) as response:
+                response.read()
             with self._lock:
-                self._reset_counts[cam_name] = self._reset_counts.get(cam_name, 0) + 1
-                self._last_reset_at[cam_name] = time.monotonic()
+                resets = self._reset_counts.get(cam_name, 0) + 1
+                self._reset_counts[cam_name] = resets
                 self._stall_counts[cam_name] = 0
-                self._prev_bytes[cam_name] = 0
-            print(f"[watchdog] Reset stalled stream '{cam_name}'", flush=True)
-            return {"ok": True, "camera": cam_name, "resets": self._reset_counts[cam_name]}
-        except Exception as ex:
-            print(f"[watchdog] Failed to reset '{cam_name}': {ex}", flush=True)
-            return {"ok": False, "camera": cam_name, "error": str(ex)}
+                self._prev_bytes.pop(cam_name, None)
+            return {"ok": True, "camera": cam_name, "resets": resets}
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            # The request URL can contain private credentials.
+            print(f"[watchdog] Stream refresh failed ({type(exc).__name__})", flush=True)
+            return {"ok": False, "camera": cam_name, "error": "Stream refresh failed"}
+        finally:
+            with self._lock:
+                self._resetting.discard(cam_name)
 
     def inspect_streams_payload(self, streams: dict[str, Any], now: float | None = None) -> list[str]:
         """Process go2rtc /api/streams JSON, update metrics, and return list of cameras to reset."""
@@ -124,8 +125,15 @@ class StreamWatchdog:
         to_reset: list[str] = []
 
         with self._lock:
+            for missing in self._metrics.keys() - streams.keys():
+                self._metrics.pop(missing)
+                self._producer_urls.pop(missing, None)
+                self._prev_bytes.pop(missing, None)
+                self._stall_counts.pop(missing, None)
             for name, info in streams.items():
                 if not isinstance(info, dict):
+                    self._metrics.pop(name, None)
+                    self._producer_urls.pop(name, None)
                     continue
                 producers = info.get("producers") or []
                 consumers = info.get("consumers") or []
@@ -134,12 +142,14 @@ class StreamWatchdog:
                     (str(p.get("format_name") or "") for p in producers if isinstance(p, dict) and p.get("format_name")),
                     "",
                 )
-                # Remember original config URL (webrtc:http://... or wyze://...) when idle
-                for p in producers:
-                    if isinstance(p, dict):
-                        u = str(p.get("url") or "")
-                        if u.startswith(("webrtc:http://", "wyze://")):
-                            self._producer_urls[name] = u
+                # Active WebRTC producers expose a temporary signaling URL.
+                # Never replay that URL or flatten a multi-source stream.
+                source = producers[0] if len(producers) == 1 else None
+                url = str(source.get("url") or "") if isinstance(source, dict) else ""
+                if url.startswith(("webrtc:http://", "webrtc:https://", "wyze://")):
+                    self._producer_urls[name] = url
+                elif not (url.startswith("wss://") and "webrtc" in fmt.lower()):
+                    self._producer_urls.pop(name, None)
 
                 protect_conn = any(
                     isinstance(c, dict) and "ui.com" in str(c.get("user_agent") or "").lower()
@@ -160,20 +170,20 @@ class StreamWatchdog:
                     bitrate_kbps = round(((bytes_recv - prev) * 8.0) / ((ts - prev_ts) * 1000.0), 1)
 
                 stalled = False
-                if consumers and active_webrtc and (bytes_recv == 0 or bytes_recv == prev):
+                if consumers and (active_webrtc or name.endswith("_protect")) and (bytes_recv == 0 or bytes_recv == prev):
                     self._stall_counts[name] = self._stall_counts.get(name, 0) + 1
                     if self._stall_counts[name] >= self.stall_checks:
                         stalled = True
                         resets = self._reset_counts.get(name, 0)
                         backoff = min(300.0, 60.0 * (2 ** min(resets, 3)))
-                        if (ts - self._last_reset_at.get(name, 0.0)) >= backoff:
+                        if active_webrtc and (ts - self._last_reset_at.get(name, 0.0)) >= backoff:
                             to_reset.append(name)
                 else:
                     self._stall_counts[name] = 0
 
                 if stalled:
                     state = "stalled"
-                elif bytes_recv > 0 and consumers:
+                elif consumers and bytes_recv > 0 and bytes_recv != prev:
                     state = "streaming"
                 elif consumers:
                     state = "connecting"
@@ -230,7 +240,7 @@ class StreamWatchdog:
             urllib.request.urlopen(req, timeout=5).read()
             self._registered_derived.add(name)
         except Exception as ex:
-            print(f"[watchdog] Failed to register derived stream '{name}': {ex}", flush=True)
+            print(f"[watchdog] Stream registration failed ({type(ex).__name__})", flush=True)
 
     def poll_once(self, enabled_cams: list[str] | None = None) -> None:
         self.ensure_rtsp_port_once()
@@ -242,8 +252,14 @@ class StreamWatchdog:
                     self.ensure_protect_streams(enabled_cams, streams)
                 for cam_name in self.inspect_streams_payload(streams):
                     self.reset_stream(cam_name)
-        except Exception:
-            pass
+            else:
+                raise ValueError("Unexpected stream inventory")
+        except Exception as exc:
+            with self._lock:
+                for metrics in self._metrics.values():
+                    metrics.update(state="unknown", stalled=False, protect_connected=False, bitrate_kbps=0.0)
+                self._producer_urls.clear()
+            print(f"[watchdog] Stream poll failed ({type(exc).__name__})", flush=True)
 
     def run_forever(self, get_enabled_cams: Any = None) -> None:
         while True:

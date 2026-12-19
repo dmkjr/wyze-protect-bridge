@@ -409,6 +409,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     .ptz-pad {
       display: inline-flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 5px;
     }
@@ -658,17 +659,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     const ptzBusy = new Set();
     const ptzPending = new Map();
+    const ptzStopping = new Set();
     for (const type of ['pointerover', 'focusin']) {
       document.getElementById('grid').addEventListener(type, preparePtz);
     }
 
     async function sendPtz(cam, pan, tilt, home = false, preset = '') {
-      if (ptzBusy.has(cam)) {
+      const stop = !home && !preset && pan === 0 && tilt === 0;
+      if (ptzStopping.has(cam)) return;
+      if (stop) {
+        ptzPending.delete(cam);
+        ptzStopping.add(cam);
+      } else if (ptzBusy.has(cam)) {
         if (!home && !preset) ptzPending.set(cam, { pan, tilt, time: performance.now() });
         else toast('Wait for the current move to finish');
         return;
       }
-      ptzBusy.add(cam);
+      if (!stop) ptzBusy.add(cam);
       let accepted = false;
       try {
         const res = await fetch(`/api/ptz/${encodeURIComponent(cam)}`, {
@@ -680,7 +687,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (res.status === 403) toast('PTZ denied. Check the trusted dashboard address.');
         else if (res.ok && reply?.ok) {
           toast(`PTZ command accepted for ${cam}`);
-          accepted = !home && !preset;
+          accepted = !stop && !home && !preset;
           // Give the camera time to update its position before another relative step.
           if (accepted) await new Promise(resolve => setTimeout(resolve, 300));
         }
@@ -688,19 +695,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       } catch {
         toast('PTZ request failed');
       } finally {
-        ptzBusy.delete(cam);
-        const next = ptzPending.get(cam);
-        ptzPending.delete(cam);
-        if (next && accepted && !document.hidden && performance.now() - next.time < 1200) {
-          sendPtz(cam, next.pan, next.tilt);
-        } else if (next) toast('Move skipped. Try again.');
+        if (stop) {
+          ptzStopping.delete(cam);
+        } else {
+          ptzBusy.delete(cam);
+          const next = ptzPending.get(cam);
+          ptzPending.delete(cam);
+          if (next && accepted && !document.hidden && performance.now() - next.time < 1200) {
+            sendPtz(cam, next.pan, next.tilt);
+          } else if (next) toast('Move skipped. Try again.');
+        }
       }
     }
 
     async function restartStream(cam) {
       try {
-        const res = await fetch(`/api/restart-stream/${encodeURIComponent(cam)}`, { method: 'POST' });
-        toast(res.ok ? `Resetting stream for ${cam}…` : `Reset failed (${res.status})`);
+        const res = await fetch(`/api/restart-stream/${encodeURIComponent(cam)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+        const reply = await res.json().catch(() => null);
+        toast(res.ok && reply?.ok ? `Refresh requested for ${cam}` : reply?.error || `Refresh failed (${res.status})`);
         setTimeout(load, 2500);
       } catch {
         toast('Reset request failed');
@@ -794,7 +806,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           ? `<span class="chip warn" data-health-chip="${safeName}">▲ Stalled</span>`
           : h.protect_connected
             ? `<span class="chip protect" data-health-chip="${safeName}">● Protect${rateTxt}</span>`
-            : `<span class="chip live" data-health-chip="${safeName}">● ${Number(c.width)}×${Number(c.height)}${rateTxt}</span>`;
+            : h.state !== 'streaming'
+              ? `<span class="chip warn" data-health-chip="${safeName}">${esc(h.state || 'unknown')}</span>`
+              : `<span class="chip live" data-health-chip="${safeName}">● ${Number(c.width)}×${Number(c.height)}${rateTxt}</span>`;
 
         const ptzHtml = c.ptz ? `
           <div class="ptz-bar">
@@ -805,6 +819,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <button class="ptz-btn" type="button" aria-label="Home position" data-ptz-cam="${safeName}" data-home="1">⌂</button>
               <button class="ptz-btn" type="button" aria-label="Tilt down" data-ptz-cam="${safeName}" data-pan="0" data-tilt="-0.5">▼</button>
               <button class="ptz-btn" type="button" aria-label="Pan right" data-ptz-cam="${safeName}" data-pan="0.5" data-tilt="0">▶</button>
+              <button class="ptz-btn" type="button" aria-label="Stop movement" data-ptz-cam="${safeName}" data-pan="0" data-tilt="0">■</button>
               <button class="ptz-btn" type="button" title="Preset 1" data-ptz-cam="${safeName}" data-preset="1">1</button>
               <button class="ptz-btn" type="button" title="Preset 2" data-ptz-cam="${safeName}" data-preset="2">2</button>
             </div>
@@ -816,7 +831,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               ${mediaHtml}
               <div class="media-badges">
                 ${statusChip}
-                ${c.keystone && c.keystone.ready ? '<span class="chip protect">✦ AI Ready</span>' : ''}
+                <span class="chip protect" data-relay-chip="${safeName}" style="${c.keystone?.ready ? '' : 'display:none'}">Relay active</span>
                 ${c.ptz ? '<span class="chip ptz">PTZ</span>' : `<span class="chip">${safeModel}</span>`}
               </div>
             </div>
@@ -898,12 +913,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (!el) continue;
         const h = c.health || {};
         const rateTxt = fmtBitrate(h.bitrate_kbps) || fmtBytes(h.bytes_recv);
+        const relay = document.querySelector(`[data-relay-chip="${CSS.escape(c.name)}"]`);
+        if (relay) relay.style.display = c.keystone?.ready ? '' : 'none';
         if (h.stalled) {
           el.className = 'chip warn';
           el.textContent = '▲ Stalled';
         } else if (h.protect_connected) {
           el.className = 'chip protect';
           el.textContent = `● Protect${rateTxt}`;
+        } else if (h.state !== 'streaming') {
+          el.className = 'chip warn';
+          el.textContent = h.state || 'unknown';
         } else {
           el.className = 'chip live';
           el.textContent = `● ${Number(c.width)}×${Number(c.height)}${rateTxt}`;

@@ -305,13 +305,13 @@ class TestEventsAndKeystone(unittest.TestCase):
             server, "ONVIF_EVENTS_ENABLED", True
         ):
             r_ok = server.compute_keystone_readiness(
-                {"name": "dayroom_cam", "enabled": True}, {"stalled": False}
+                {"name": "dayroom_cam", "enabled": True}, {"state": "streaming", "stalled": False}
             )
             self.assertTrue(r_ok["ready"])
             self.assertEqual(r_ok["score"], 4)
 
             r_off = server.compute_keystone_readiness(
-                {"name": "dayroom_cam", "enabled": False}, {"stalled": False}
+                {"name": "dayroom_cam", "enabled": False}, {"state": "streaming", "stalled": False}
             )
             self.assertFalse(r_off["ready"])
 
