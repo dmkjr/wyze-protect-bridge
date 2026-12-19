@@ -127,6 +127,44 @@ class TransportTest(unittest.TestCase):
         server.continuous_move(SAMPLE_CAM, 1, 0, None)
         motor.assert_called_once_with(None)
 
+    def test_idle_refresh_only_reads_existing_free_session(self):
+        import pan3
+        m = pan3.Motor("AA11BB22CC33")
+        with patch.object(pan3.subprocess, "Popen") as spawn:
+            m.keep_warm()
+            with patch.object(m, "process") as proc:
+                proc.poll.return_value = 0
+                m.keep_warm()
+                proc.poll.return_value = None
+                with m.lock:
+                    m.keep_warm()
+                proc.stdin.write.assert_not_called()
+                with patch.object(pan3.select, "select", return_value=([], [], [])) as select:
+                    with self.assertRaises(pan3.MotorError):
+                        m.keep_warm()
+                    select.assert_called_once_with([proc.stdout], [], [], 0.5)
+                proc.stdin.write.assert_called_once_with(b'{"action": "position"}\n')
+                self.assertIsNone(m.process)
+                self.assertFalse(m.lock.locked())
+            spawn.assert_not_called()
+
+    def test_warm_loop_stops_on_listener_replacement(self):
+        name = SAMPLE_CAM["name"]
+        listener = object()
+        self.invert_direct_camera()
+        with patch.dict(server._ACTIVE_LISTENERS, {name: listener}), patch.object(
+            server, "PAN3_KEEP_WARM", {name}
+        ), patch.object(server.Motor, "keep_warm", side_effect=server.MotorError) as read:
+            def tick(seconds):
+                self.assertLess(seconds, 120)
+                if read.called:
+                    server._ACTIVE_LISTENERS[name] = object()
+
+            server.Motor.call.return_value = POS["position"]
+            with patch.object(server.time, "sleep", side_effect=tick):
+                server.probe_ptz(dict(SAMPLE_CAM), listener)
+            read.assert_called_once_with()
+
     def test_idle_reconnect_never_replays_writes(self):
         import pan3
         m = pan3.Motor("AA11BB22CC33")

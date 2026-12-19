@@ -88,9 +88,20 @@ class Motor:
                     raise
                 return self._exchange(None)
 
-    def _exchange(self, cmd: dict | None):
+    def keep_warm(self):
+        """Refresh an existing session only. Never queue behind movement or retry."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            self._exchange(None, idle=True)
+        finally:
+            self.lock.release()
+
+    def _exchange(self, cmd: dict | None, *, idle: bool = False):
         try:
             if self.process is None or self.process.poll() is not None:
+                if idle:
+                    return None
                 self.close()
                 if time.monotonic() >= self.expires:
                     self.url = camera_url(self.mac)
@@ -105,7 +116,7 @@ class Motor:
             if request == {"action": "move", "direction": "stop"}:
                 request = {"action": "stop"}
             p.stdin.write(json.dumps(request).encode() + b"\n")
-            if not select.select([p.stdout], [], [], 8)[0]:
+            if not select.select([p.stdout], [], [], 0.5 if idle else 8)[0]:
                 raise TimeoutError
             result = json.loads(p.stdout.readline(512))
             if cmd and result is not True:

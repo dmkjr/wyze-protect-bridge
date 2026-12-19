@@ -356,6 +356,9 @@ PAN3_INVERT_PTZ = {n.strip() for n in os.getenv("PAN3_INVERT_PTZ", "").split(","
 PTZ_DASHBOARD_IP = os.getenv("PTZ_DASHBOARD_IP", "")
 PTZ_CONTROLLER = os.getenv("PTZ_CONTROLLER_IP", "")
 PROTECT_DISCOVERY_CAMERA = os.getenv("PROTECT_DISCOVERY_CAMERA", "").strip()
+PAN3_KEEP_WARM = PAN3_CAMERAS.intersection(
+    n.strip() for n in os.getenv("PAN3_KEEP_WARM_CAMERAS", "").split(",") if n.strip()
+)
 MOTORS: dict[str, Motor] = {}
 PTZ_LOCKS: dict[str, threading.Lock] = {}
 
@@ -1246,7 +1249,7 @@ def start_onvif_listener(cam: dict[str, Any]) -> bool:
             # motor session must not cause Protect to cache a video-only profile.
             cam["ptz"] = bool(name in PAN3_CAMERAS and cam.get("model") == "HL_PAN3"
                               and cam.get("mac"))
-            threading.Thread(target=probe_ptz, args=(cam,), daemon=True).start()
+            threading.Thread(target=probe_ptz, args=(cam, srv), daemon=True).start()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(
         f"[onvif] Serving {cam['nickname']} ({name}) on {HOST_IP}:{port} (PTZ={cam.get('ptz', False)}, AAC={PROTECT_AUDIO_AAC})",
@@ -1627,7 +1630,21 @@ def telemetry_loop(camera_count: int) -> None:
         time.sleep(24 * 60 * 60)
 
 
-def probe_ptz(cam: dict) -> None:
+def maintain_motor(name: str, listener: ThreadedTCPServer) -> None:
+    # Protect has no dashboard hover event. Refresh before the helper idles out
+    # at 120s, without caching a position or issuing any movement.
+    while True:
+        time.sleep(45)
+        with _LISTENER_LOCK:
+            if _ACTIVE_LISTENERS.get(name) is not listener:
+                return
+        try:
+            MOTORS[name].keep_warm()
+        except MotorError:
+            print("[ptz] Idle read failed, will reconnect on demand", flush=True)
+
+
+def probe_ptz(cam: dict, listener: ThreadedTCPServer | None = None) -> None:
     """Keep video discovery available while the control bridge starts."""
     for attempt in range(6):
         try:
@@ -1640,6 +1657,8 @@ def probe_ptz(cam: dict) -> None:
             time.sleep(5)
         else:
             cam["ptz"] = True
+            if listener is not None and cam["name"] in PAN3_KEEP_WARM:
+                maintain_motor(cam["name"], listener)
             return
 
 
