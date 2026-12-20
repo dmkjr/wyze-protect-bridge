@@ -75,3 +75,5 @@ The dashboard checks the camera stream and its AAC relay separately. For a camer
 Stream refresh uses the original single source only when the watchdog has observed it. If it has seen only a temporary signaling address or multiple sources, it leaves the registration alone. Check the source configuration before retrying. Direct Pan V3 dashboard refresh uses the same access checks as motor control.
 
 For a Pan V3, test short arrow presses and holds separately. A normal Protect pan starts with a six-degree target step, bounded by travel limits. Fine input below a quarter of full speed and subsequent steps remain proportional. Use Stop on the bridge pad to cancel pending movement. Confirm actual movement and continuous recording in playback after each test.
+
+For Linux host networking with multiple cameras on one recorder, see the [dedicated DHCP address guide](../ops/multi-ip.md).

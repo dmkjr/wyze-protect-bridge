@@ -33,3 +33,14 @@ for (const action of ['move', 'home', 'preset']) {
     assert.equal(calls.length, 2);
   });
 }
+
+test('ONVIF, discovery and adoption stay distinct even with a live consumer', () => {
+  const ctx = {};
+  runInNewContext(ui.slice(ui.indexOf('function protectStatus'), ui.indexOf('function render()')), ctx);
+  const cam = {enabled: true, health: {protect_connected: true}, discovery: 'Needs separate IP'};
+  assert.equal(ctx.protectStatus(cam), 'Needs separate IP · Adoption unverified');
+  cam.discovery = 'Discoverable';
+  cam.adoption_verified = '2026-01-01';
+  assert.equal(ctx.protectStatus(cam), 'Discoverable · Adopted (verified 2026-01-01)');
+  assert.ok(!ui.includes('Protect ON'));
+});

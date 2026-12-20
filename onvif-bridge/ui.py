@@ -519,7 +519,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       <div class="metrics" aria-live="polite">
         <span class="pill ok"><span class="dot"></span><span id="m-count">0 Cameras</span></span>
-        <span class="pill accent" id="m-slots">0 / 10 AI Port</span>
+        <span class="pill accent" id="m-slots">0 discoverable</span>
         <span class="pill" id="m-audio">AAC Audio</span>
         <span class="pill" id="m-rtsp">RTSP :8555</span>
         <span class="pill" id="m-wsd">WS-Discovery</span>
@@ -536,7 +536,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <input class="search" id="search" type="search" placeholder="Filter cameras by name or model…" aria-label="Filter cameras" />
         <div class="seg" role="group" aria-label="Camera filter">
           <button class="active" data-filter="all" type="button">All</button>
-          <button data-filter="enabled" type="button">In Protect</button>
+          <button data-filter="enabled" type="button">ONVIF enabled</button>
           <button data-filter="ptz" type="button">PTZ</button>
         </div>
       </div>
@@ -560,7 +560,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   <dialog id="adopt-modal">
     <h2>Adopt into UniFi Protect &amp; Keystone AI</h2>
-    <p>Enable <strong>Discover Third-Party Cameras</strong> in UniFi Protect → Settings → System → Advanced. Cameras auto-appear via WS-Discovery, or use the <strong>?</strong> icon → <strong>Try Advanced Adoption</strong> with the endpoints below. Pair adopted cameras with your <strong>Keystone virtual AI Port</strong> for local smart detections, descriptions, faces, Smart Audio, and Find Anything search.</p>
+    <p>Enable <strong>Discover Third-Party Cameras</strong> in UniFi Protect → Settings → System → Advanced. ONVIF enables the endpoint. Discoverable means the bridge can advertise it to Protect. Adoption dates reflect the last recorder check. For cameras marked “Needs separate IP”, assign a dedicated address before adoption. For discoverable cameras, use the <strong>?</strong> icon → <strong>Try Advanced Adoption</strong> with the endpoints below. Pair adopted cameras with your <strong>Keystone virtual AI Port</strong> for local smart detections, descriptions, faces, Smart Audio, and Find Anything search.</p>
     <p id="keystone-summary" style="font-size: 0.82rem; font-weight: 600;"></p>
     <table class="kv-table">
       <thead><tr><th>Camera</th><th>ONVIF Address</th><th>RTSP Stream</th><th>Keystone AI</th><th>PTZ</th></tr></thead>
@@ -726,7 +726,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ enabled: nextEnabled })
         });
-        toast(res.ok ? `${cam} ${nextEnabled ? 'exposed to Protect' : 'hidden from Protect'}` : `Toggle failed (${res.status})`);
+        toast(res.ok ? `${cam} ${nextEnabled ? 'ONVIF enabled' : 'ONVIF disabled'}` : `Toggle failed (${res.status})`);
         load();
       } catch {
         toast('Toggle request failed');
@@ -768,6 +768,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return ` · ${n} B`;
     }
 
+    function protectStatus(c) {
+      const adoption = c.adoption_verified ? 'Adopted (verified ' + c.adoption_verified + ')' : 'Adoption unverified';
+      return (c.discovery || 'Discovery unknown') + ' · ' + adoption;
+    }
+
     function render() {
       const grid = document.getElementById('grid');
       if (!state.data) return;
@@ -788,7 +793,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const ts = Date.now();
 
       grid.innerHTML = cams.map(c => {
-        const onvifAddr = `${host}:${c.port}`;
+        const onvifAddr = `${c.host || host}:${c.port}`;
         const safeName = esc(c.name);
         const safeNick = esc(c.nickname);
         const safeModel = esc(c.model);
@@ -842,18 +847,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <div class="cam-meta">${safeModel} · FW ${safeFw} · ${safeMac}</div>
                 </div>
                 <div style="display:flex; gap:6px; align-items:center;">
-                  <button class="btn" style="height:30px; padding:0 9px; font-size:0.72rem; ${c.enabled ? 'border-color:var(--ok); color:var(--ok); background:var(--ok-soft);' : ''}" type="button" data-toggle-cam="${safeName}" data-next-enabled="${c.enabled ? '0' : '1'}">${c.enabled ? 'Protect ON' : 'Protect OFF'}</button>
+                  <button class="btn" style="height:30px; padding:0 9px; font-size:0.72rem; ${c.enabled ? 'border-color:var(--ok); color:var(--ok); background:var(--ok-soft);' : ''}" type="button" data-toggle-cam="${safeName}" data-next-enabled="${c.enabled ? '0' : '1'}">${c.enabled ? 'ONVIF on' : 'ONVIF off'}</button>
                   ${c.wakeable ? `<button class="ptz-btn" type="button" title="Wake battery/doorbell camera" aria-label="Wake camera" data-wake-cam="${safeName}">☀</button>` : ''}
                   ${c.enabled ? `<button class="ptz-btn" type="button" title="Send test ONVIF motion event" aria-label="Send test motion event" data-motion-cam="${safeName}">⚡</button>` : ''}
                   <button class="ptz-btn" type="button" title="Reset stream" aria-label="Reset stream" data-reset-cam="${safeName}">↻</button>
                 </div>
               </div>
+              <div class="cam-meta" data-discovery="${safeName}">${esc(protectStatus(c))}</div>
               <div class="endpoints">
                 <button class="copy-btn" type="button" data-copy="${safeOnvif}" data-label="ONVIF address">
                   <span class="lbl">ONVIF</span><span>${safeOnvif}</span>
                 </button>
                 <button class="copy-btn" type="button" data-copy="${safeRtsp}" data-label="RTSP URL">
-                  <span class="lbl">RTSP</span><span>:${Number(state.data.rtsp_port)}/${safeName}</span>
+                  <span class="lbl">RTSP</span><span>${esc(c.host || host)}:${Number(state.data.rtsp_port)}/${esc(c.rtsp.split("/").pop())}</span>
                 </button>
               </div>
               ${ptzHtml}
@@ -904,11 +910,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       state.data = data;
       const cams = data.cameras || [];
       const enabledCams = cams.filter(c => c.enabled);
-      const ks = data.keystone || {};
-      const slotLimit = ks.ai_port_slot_limit || 10;
       document.getElementById('m-count').textContent = `${cams.length} Camera${cams.length === 1 ? '' : 's'}`;
-      document.getElementById('m-slots').textContent = `${enabledCams.length} / ${slotLimit} AI Port`;
+      document.getElementById('m-slots').textContent = `${enabledCams.filter(c => c.discovery === 'Discoverable').length} discoverable`;
       for (const c of cams) {
+        const discovery = document.querySelector(`[data-discovery="${CSS.escape(c.name)}"]`);
+        if (discovery) discovery.textContent = protectStatus(c);
         const el = document.querySelector(`[data-health-chip="${CSS.escape(c.name)}"]`);
         if (!el) continue;
         const h = c.health || {};
@@ -951,20 +957,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cams = state.data.cameras || [];
       const enabledCams = cams.filter(c => c.enabled);
       const ks = state.data.keystone || {};
-      const slotLimit = ks.ai_port_slot_limit || 10;
       document.getElementById('m-count').textContent = `${cams.length} Camera${cams.length === 1 ? '' : 's'}`;
-      document.getElementById('m-slots').textContent = `${enabledCams.length} / ${slotLimit} AI Port`;
+      document.getElementById('m-slots').textContent = `${enabledCams.filter(c => c.discovery === 'Discoverable').length} discoverable`;
       document.getElementById('m-audio').textContent = state.data.audio_aac ? 'AAC Audio ON' : 'Video Only';
       document.getElementById('m-rtsp').textContent = `RTSP :${state.data.rtsp_port}`;
       document.getElementById('m-wsd').textContent = state.data.ws_discovery ? 'WS-Discovery ON' : 'WS-Discovery OFF';
       document.getElementById('keystone-summary').textContent = ks.configured
-        ? `Keystone (${ks.url}): ${ks.reachable ? '● Reachable' : '▲ Unreachable'} · AI Port Slots: ${enabledCams.length} / ${slotLimit}`
-        : `Keystone AI Port Slots: ${enabledCams.length} / ${slotLimit} · AAC Smart Audio: ${state.data.audio_aac ? 'Ready' : 'Off'} · ONVIF Events: ${state.data.onvif_events ? 'Enabled' : 'Off'}`;
+        ? `Keystone (${ks.url}): ${ks.reachable ? '● Reachable' : '▲ Unreachable'} · ONVIF enabled: ${enabledCams.length}`
+        : `Keystone ONVIF enabled: ${enabledCams.length} · AAC Smart Audio: ${state.data.audio_aac ? 'Ready' : 'Off'} · ONVIF Events: ${state.data.onvif_events ? 'Enabled' : 'Off'}`;
       document.getElementById('adopt-creds').textContent = `ONVIF Username: ${state.data.onvif_user}  |  Password: ${state.data.onvif_pass_hint}`;
       document.getElementById('adopt-rows').innerHTML = enabledCams.map(c => {
         const kr = c.keystone || {};
         const aiLabel = kr.ready ? `Ready (${kr.score}/${kr.max_score})` : `Check (${kr.score || 0}/${kr.max_score || 4})`;
-        return `<tr><td>${esc(c.nickname)}</td><td class="mono">${esc(state.data.host_ip)}:${Number(c.port)}</td><td class="mono">${esc(c.rtsp)}</td><td>${esc(aiLabel)}</td><td>${c.ptz ? 'Yes' : '—'}</td></tr>`;
+        return `<tr><td>${esc(c.nickname)}<br>${esc(protectStatus(c))}</td><td class="mono">${esc(c.host || state.data.host_ip)}:${Number(c.port)}</td><td class="mono">${esc(c.rtsp)}</td><td>${esc(aiLabel)}</td><td>${c.ptz ? 'Yes' : '—'}</td></tr>`;
       }).join('');
       applyCols(state.cols);
       applyMode(state.mode);

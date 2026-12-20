@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import http.client
 import http.server
+import ipaddress
 import json
 import math
 import os
@@ -141,13 +142,13 @@ def compute_keystone_readiness(cam: dict[str, Any], health: dict[str, Any], endp
     }
 
 
-def get_rtsp_uri(cam_name: str, sub: bool = False) -> str:
+def get_rtsp_uri(cam_name: str, sub: bool = False, *, host: str | None = None) -> str:
     """Return the UniFi Protect RTSP URI for a camera (AAC-transcoded by default)."""
     if sub and PROTECT_SUBSTREAM:
-        return f"rtsp://{HOST_IP}:{RTSP_PORT}/{cam_name}_sub"
+        return f"rtsp://{host or HOST_IP}:{RTSP_PORT}/{cam_name}_sub"
     if PROTECT_AUDIO_AAC:
-        return f"rtsp://{HOST_IP}:{RTSP_PORT}/{cam_name}_protect"
-    return f"rtsp://{HOST_IP}:{RTSP_PORT}/{cam_name}?video=h264"
+        return f"rtsp://{host or HOST_IP}:{RTSP_PORT}/{cam_name}_protect"
+    return f"rtsp://{host or HOST_IP}:{RTSP_PORT}/{cam_name}?video=h264"
 
 
 def get_combined_health(cam_name: str) -> dict[str, Any]:
@@ -356,6 +357,68 @@ PAN3_INVERT_PTZ = {n.strip() for n in os.getenv("PAN3_INVERT_PTZ", "").split(","
 PTZ_DASHBOARD_IP = os.getenv("PTZ_DASHBOARD_IP", "")
 PTZ_CONTROLLER = os.getenv("PTZ_CONTROLLER_IP", "")
 PROTECT_DISCOVERY_CAMERA = os.getenv("PROTECT_DISCOVERY_CAMERA", "").strip()
+
+
+
+def camera_ips(setting: str) -> dict[str, str]:
+    """Local camera addresses keyed by hardware identity, independent of fleet order."""
+    if not setting.strip():
+        return {}
+    if not PTZ_CONTROLLER or not PROTECT_DISCOVERY_CAMERA:
+        raise ValueError("Set a controller and primary camera before assigning aliases")
+    lan = ipaddress.IPv4Network(f"{HOST_IP}/24", strict=False)
+    used = {lan.network_address, lan.broadcast_address, ipaddress.IPv4Address(HOST_IP),
+            ipaddress.IPv4Address(PTZ_CONTROLLER)}
+    result = {}
+    for entry in setting.split(","):
+        mac, _, addr = entry.strip().partition("=")
+        mac = mac.strip().replace(":", "").upper()
+        ip = ipaddress.IPv4Address(addr.strip())
+        if (len(mac) != 12 or any(c not in "0123456789ABCDEF" for c in mac)
+                or mac in result or ip in used or ip not in lan or ip.is_loopback or ip.is_multicast):
+            raise ValueError("Invalid or conflicting Protect camera address")
+        result[mac] = str(ip)
+        used.add(ip)
+    return result
+
+
+CAMERA_IPS = camera_ips(os.getenv("PROTECT_CAMERA_IPS", ""))
+DISCOVERY_READY = threading.Event()
+
+
+def camera_host(cam):
+    if cam["name"] == PROTECT_DISCOVERY_CAMERA:
+        return HOST_IP
+    return CAMERA_IPS.get(format_mac(cam["mac"]).replace(":", ""), HOST_IP)
+
+
+def adoption_records():
+    # Optional operator attestation, never inferred from a viewer or relay.
+    path = os.getenv("PROTECT_ADOPTIONS_FILE")
+    if not path or not PTZ_CONTROLLER:
+        return {}
+    try:
+        with open(path, "rb") as f:
+            data = json.loads(f.read(65537))
+        if isinstance(data, dict) and data.get("controller") == PTZ_CONTROLLER:
+            records = data.get("cameras")
+            if isinstance(records, dict):
+                return records
+    except (OSError, ValueError):
+        return {}
+    return {}
+
+
+def adoption_date(cam, records):
+    record = records.get(format_mac(cam["mac"]))
+    if not isinstance(record, dict) or record.get("endpoint") != f"{camera_host(cam)}:{cam['port']}":
+        return None
+    try:
+        return datetime.strptime(record["verified"], "%Y-%m-%d").date().isoformat()
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 PAN3_KEEP_WARM = PAN3_CAMERAS.intersection(
     n.strip() for n in os.getenv("PAN3_KEEP_WARM_CAMERAS", "").split(",") if n.strip()
 )
@@ -630,7 +693,8 @@ def build_soap_response(
     port = int(cam["port"])
     w, h = camera_resolution(cam)
     ptz = bool(cam.get("ptz", False))
-    base_url = f"http://{HOST_IP}:{port}"
+    host = camera_host(cam)
+    base_url = f"http://{host}:{port}"
     snap_url = f"{base_url}/snapshot"
     now = datetime.now(timezone.utc)
 
@@ -642,7 +706,7 @@ def build_soap_response(
             or ""
         )
     is_sub = PROTECT_SUBSTREAM and req_profile.endswith("_sub")
-    rtsp_url = get_rtsp_uri(name, sub=is_sub)
+    rtsp_url = get_rtsp_uri(name, sub=is_sub, host=host)
 
     audio_out_cfg = (
         f'<tt:AudioOutputConfiguration token="AOC_{name}">'
@@ -796,7 +860,7 @@ def build_soap_response(
         return (
             '<tds:GetNetworkInterfacesResponse><tds:NetworkInterfaces token="eth0">'
             f"<tt:Enabled>true</tt:Enabled><tt:Info><tt:Name>eth0</tt:Name><tt:HwAddress>{mac_fmt}</tt:HwAddress><tt:MTU>1500</tt:MTU></tt:Info>"
-            f"<tt:IPv4><tt:Enabled>true</tt:Enabled><tt:Config><tt:Manual><tt:Address>{HOST_IP}</tt:Address><tt:PrefixLength>24</tt:PrefixLength></tt:Manual><tt:DHCP>false</tt:DHCP></tt:Config></tt:IPv4>"
+            f"<tt:IPv4><tt:Enabled>true</tt:Enabled><tt:Config><tt:Manual><tt:Address>{host}</tt:Address><tt:PrefixLength>24</tt:PrefixLength></tt:Manual><tt:DHCP>false</tt:DHCP></tt:Config></tt:IPv4>"
             "</tds:NetworkInterfaces></tds:GetNetworkInterfacesResponse>"
         )
     if action == "GetScopes":
@@ -1099,7 +1163,7 @@ def make_handler(cam: dict[str, Any]):
                     "camera": name,
                     "nickname": nickname,
                     "mac": mac_fmt,
-                    "rtsp": get_rtsp_uri(name),
+                    "rtsp": get_rtsp_uri(name, host=camera_host(cam)),
                     "ptz": bool(cam.get("ptz")),
                 }
             ).encode("utf-8")
@@ -1159,7 +1223,7 @@ def build_probe_match(cam: dict[str, Any], msg_id: str) -> bytes:
     model = xml_escape(cam["model"])
     nick = xml_escape(cam["nickname"].replace(" ", "%20"))
     safe_msg_id = xml_escape(msg_id)
-    xaddr = f"http://{HOST_IP}:{port}/onvif/device_service"
+    xaddr = f"http://{camera_host(cam)}:{port}/onvif/device_service"
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
@@ -1182,10 +1246,67 @@ def build_probe_match(cam: dict[str, Any], msg_id: str) -> bytes:
 
 def discovery_targets(cameras, source):
     """A Protect console can combine different ONVIF ports on the same host."""
-    if not PROTECT_DISCOVERY_CAMERA or source != PTZ_CONTROLLER:
+    if not PROTECT_DISCOVERY_CAMERA:
         return cameras
+    if source != PTZ_CONTROLLER:
+        return [cam for cam in cameras if camera_host(cam) == HOST_IP]
     matches = [cam for cam in cameras if cam["name"] == PROTECT_DISCOVERY_CAMERA]
-    return matches if len(matches) == 1 else []
+    if len(matches) != 1:
+        return []
+    for cam in cameras:
+        host = camera_host(cam)
+        if host != HOST_IP and sum(camera_host(c) == host for c in cameras) == 1:
+            matches.append(cam)
+    return matches
+
+
+def send_match(sock, cam, msg_id, addr):
+    payload = build_probe_match(cam, msg_id)
+    host = camera_host(cam)
+    if not CAMERA_IPS:
+        sock.sendto(payload, addr)
+    else:
+        # Linux IP_PKTINFO selects the alias without changing the primary
+        # socket, multicast membership, source port or routing table.
+        pkt = struct.pack("=I4s4s", 0, socket.inet_aton(host), bytes(4))
+        sock.sendmsg([payload], [(socket.IPPROTO_IP, getattr(socket, "IP_PKTINFO", 8), pkt)], 0, addr)
+
+
+def address_available(cam):
+    host = camera_host(cam)
+    if host == HOST_IP:
+        return True
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind((host, 0))
+        return True
+    except OSError:
+        return False
+
+
+def discovery_states(cameras):
+    with _LISTENER_LOCK:
+        listening = set(_ACTIVE_LISTENERS)
+    active = [c for c in cameras if c.get("enabled", True) and c["name"] in listening]
+    targets = discovery_targets(active, PTZ_CONTROLLER)
+    states = {}
+    for cam in cameras:
+        if not cam.get("enabled", True):
+            state = "Disabled"
+        elif not address_available(cam):
+            state = "Waiting for virtual IP"
+        elif cam["name"] not in listening:
+            state = "Listener unavailable"
+        elif not WS_DISCOVERY_ENABLED or not DISCOVERY_READY.is_set():
+            state = "Discovery unavailable"
+        elif cam in targets:
+            state = "Discoverable"
+        elif camera_host(cam) == HOST_IP and cam["name"] != PROTECT_DISCOVERY_CAMERA:
+            state = "Needs separate IP"
+        else:
+            state = "Check primary or duplicate address"
+        states[cam["name"]] = state
+    return states
 
 
 def ws_discovery_loop(cameras: list[dict[str, Any]] | None = None) -> None:
@@ -1196,6 +1317,7 @@ def ws_discovery_loop(cameras: list[dict[str, Any]] | None = None) -> None:
         sock.bind(("", 3702))
         mreq = struct.pack("4sl", socket.inet_aton("239.255.255.250"), socket.INADDR_ANY)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        DISCOVERY_READY.set()
         print("[ws-discovery] Listening on 239.255.255.250:3702", flush=True)
     except Exception as ex:
         print(f"[ws-discovery] Failed to bind 3702: {ex}", flush=True)
@@ -1220,8 +1342,14 @@ def ws_discovery_loop(cameras: list[dict[str, Any]] | None = None) -> None:
             if not msg_id:
                 continue
             active_cams = REGISTRY.enabled_cameras() if cameras is None else cameras
+            with _LISTENER_LOCK:
+                listening = set(_ACTIVE_LISTENERS)
+            active_cams = [c for c in active_cams if c["name"] in listening and address_available(c)]
             for cam in discovery_targets(active_cams, addr[0]):
-                sock.sendto(build_probe_match(cam, msg_id), addr)
+                try:
+                    send_match(sock, cam, msg_id, addr)
+                except OSError as ex:
+                    print(f"[ws-discovery] reply failed on port {cam['port']}: {ex}", flush=True)
         except Exception as ex:
             print(f"[ws-discovery] error: {ex}", flush=True)
 
@@ -1239,7 +1367,10 @@ def start_onvif_listener(cam: dict[str, Any]) -> bool:
         if name in _ACTIVE_LISTENERS:
             return False
         try:
-            srv = ThreadedTCPServer(("0.0.0.0", port), make_handler(cam))
+            if CAMERA_IPS and not (REGISTRY.get(name) or {}).get("enabled", False):
+                return False
+            bind_ip = camera_host(cam) if CAMERA_IPS else "0.0.0.0"
+            srv = ThreadedTCPServer((bind_ip, port), make_handler(cam))
         except OSError as ex:
             print(f"[onvif] Failed to bind {name} on :{port}: {ex}", flush=True)
             return False
@@ -1252,7 +1383,7 @@ def start_onvif_listener(cam: dict[str, Any]) -> bool:
             threading.Thread(target=probe_ptz, args=(cam, srv), daemon=True).start()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(
-        f"[onvif] Serving {cam['nickname']} ({name}) on {HOST_IP}:{port} (PTZ={cam.get('ptz', False)}, AAC={PROTECT_AUDIO_AAC})",
+        f"[onvif] Serving {cam['nickname']} ({name}) on {camera_host(cam)}:{port} (PTZ={cam.get('ptz', False)}, AAC={PROTECT_AUDIO_AAC})",
         flush=True,
     )
     return True
@@ -1306,13 +1437,15 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
     def _build_status_dict() -> dict[str, Any]:
         go2rtc_port = int(GO2RTC_URL.rsplit(":", 1)[-1]) if ":" in GO2RTC_URL else 1984
         cur_cams = _current_cameras()
+        states = discovery_states(cur_cams)
+        records = adoption_records()
         return {
             "status": "ok",
             "version": APP_VERSION,
             "host_ip": HOST_IP,
             "rtsp_port": RTSP_PORT,
             "go2rtc_port": go2rtc_port,
-            "ws_discovery": WS_DISCOVERY_ENABLED,
+            "ws_discovery": WS_DISCOVERY_ENABLED and DISCOVERY_READY.is_set(),
             "onvif_events": ONVIF_EVENTS_ENABLED,
             "audio_aac": PROTECT_AUDIO_AAC,
             "substream": PROTECT_SUBSTREAM,
@@ -1328,6 +1461,9 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     "model": c["model"],
                     "fw": c.get("fw", "1.0.0"),
                     "port": int(c["port"]),
+                    "host": camera_host(c),
+                    "discovery": states[c["name"]],
+                    "adoption_verified": adoption_date(c, records),
                     "width": camera_resolution(c)[0],
                     "height": camera_resolution(c)[1],
                     "ptz": bool(c.get("ptz", False)),
@@ -1338,7 +1474,7 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     "health": (h := get_combined_health(c["name"])),
                     "events": EVENTS.get_camera_event_status(c["name"]),
                     "keystone": compute_keystone_readiness(c, h, endpoint),
-                    "rtsp": get_rtsp_uri(c["name"]),
+                    "rtsp": get_rtsp_uri(c["name"], host=camera_host(c)),
                 }
                 for c in cur_cams
             ],
@@ -1741,7 +1877,12 @@ def main() -> None:
         threading.Thread(target=ws_discovery_loop, daemon=True).start()
 
     while True:
-        time.sleep(60)
+        time.sleep(10 if CAMERA_IPS else 60)
+        # The host DHCP unit can finish later than Docker at boot.
+        if CAMERA_IPS:
+            for cam in REGISTRY.enabled_cameras():
+                if address_available(cam):
+                    start_onvif_listener(cam)
 
 
 if __name__ == "__main__":
