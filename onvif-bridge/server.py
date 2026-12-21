@@ -755,6 +755,8 @@ def build_soap_response(
     w, h = camera_resolution(cam)
     ptz = bool(cam.get("ptz", False))
     host = camera_host(cam)
+    if not host:
+        return ptz_fault("Camera address pending")
     base_url = f"http://{host}:{port}"
     snap_url = f"{base_url}/snapshot"
     now = datetime.now(timezone.utc)
@@ -1203,6 +1205,9 @@ def make_handler(cam: dict[str, Any]):
             print(f"[{name}:{port}] {self.address_string()} {fmt % args}", flush=True)
 
         def do_GET(self) -> None:
+            if not camera_host(cam):
+                self.send_error(503, "Camera address pending")
+                return
             if self.path.startswith("/snapshot"):
                 try:
                     with urllib.request.urlopen(
@@ -1284,7 +1289,10 @@ def build_probe_match(cam: dict[str, Any], msg_id: str) -> bytes:
     model = xml_escape(cam["model"])
     nick = xml_escape(cam["nickname"].replace(" ", "%20"))
     safe_msg_id = xml_escape(msg_id)
-    xaddr = f"http://{camera_host(cam)}:{port}/onvif/device_service"
+    host = camera_host(cam)
+    if not host:
+        raise ValueError("Camera address pending")
+    xaddr = f"http://{host}:{port}/onvif/device_service"
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '

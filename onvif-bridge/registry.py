@@ -60,6 +60,14 @@ class CameraRegistry:
                 if os.path.exists(f.name):
                     os.unlink(f.name)
 
+    def _save_discovered(self) -> None:
+        # Inventory refresh can still serve cameras on a read-only mount.
+        # Explicit dashboard changes must instead fail if not durable.
+        try:
+            self._save()
+        except OSError as exc:
+            print(f"[registry] Cannot persist discovered cameras (errno={exc.errno})", flush=True)
+
     def lease_requested(self, cam: dict[str, Any]) -> bool:
         with self._lock:
             rec = self._persisted.get(str(cam["mac"]).upper(), {})
@@ -87,7 +95,7 @@ class CameraRegistry:
                 entry["enabled"] = bool(self._persisted[mac].get("enabled", True))
                 self._cameras[entry["name"]] = entry
             if changed:
-                self._save()
+                self._save_discovered()
             return list(self._cameras.values())
 
     @staticmethod
@@ -129,7 +137,7 @@ class CameraRegistry:
                 self._cameras[name] = entry
                 added.append(dict(entry))
             if changed:
-                self._save()
+                self._save_discovered()
         return added
 
     def sync_from_list(self, raw_cams: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -172,7 +180,7 @@ class CameraRegistry:
                 if not was_present and entry["enabled"]:
                     newly_enabled.append(dict(entry))
             if changed:
-                self._save()
+                self._save_discovered()
         return newly_enabled
 
     def sync_from_wyze_bridge(self, wyze_bridge_url: str) -> list[dict[str, Any]]:

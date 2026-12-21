@@ -81,6 +81,12 @@ class AutoDiscoveryTest(unittest.TestCase):
         rows["AA11BB22CC03"] = rows.pop("AB_CAM_AA11BB22CC03")
         self.assertNotIn(("start", 8003), actions(policy, rows))
 
+    def test_read_only_seed_keeps_inventory(self):
+        reg = server.CameraRegistry(str(Path(self.folder.name) / "readonly.json"))
+        with patch.object(reg, "_save", side_effect=OSError):
+            reg.seed_static(self.fleet)
+            self.assertEqual(len(reg.all_cameras()), len(self.fleet))
+
     def test_reject_conflicts(self):
         rows = self.rows()
         rows["AA11BB22CC04"]["port"] = 8002
@@ -129,6 +135,14 @@ class AutoDiscoveryTest(unittest.TestCase):
                     self.assertNotIn("cam3", server._ACTIVE_LISTENERS)
                     cam = self.reg.get("cam3")
                     self.assertIsNone(server.camera_host(cam))
+                    for action in ("GetStreamUri", "GetSnapshotUri"):
+                        self.assertTrue(
+                            server.build_soap_response(cam, action).startswith(
+                                "<s:Fault>"
+                            )
+                        )
+                    with self.assertRaises(ValueError):
+                        server.build_probe_match(cam, "id")
                     self.assertEqual(
                         server.discovery_states([cam])["cam3"],
                         "Requesting DHCP address",
