@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import urllib.request
 from typing import Any
@@ -47,12 +48,22 @@ class CameraRegistry:
         return {}
 
     def _save(self) -> None:
-        try:
-            os.makedirs(os.path.dirname(self.registry_file) or ".", exist_ok=True)
-            with open(self.registry_file, "w", encoding="utf-8") as f:
+        directory = os.path.dirname(self.registry_file) or "."
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as f:
+            try:
                 json.dump(self._persisted, f, indent=2)
-        except OSError:
-            pass
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(f.name, self.registry_file)
+            finally:
+                if os.path.exists(f.name):
+                    os.unlink(f.name)
+
+    def lease_requested(self, cam: dict[str, Any]) -> bool:
+        with self._lock:
+            rec = self._persisted.get(str(cam["mac"]).upper(), {})
+            return rec.get("port") == cam["port"] and rec.get("auto_lease") is True
 
     def _next_free_port(self) -> int:
         used = {int(v["port"]) for v in self._persisted.values() if "port" in v}
@@ -172,15 +183,22 @@ class CameraRegistry:
             return self.sync_from_list(raw_cams)
         return []
 
-    def set_enabled(self, cam_name: str, enabled: bool) -> dict[str, Any] | None:
+    def set_enabled(self, cam_name: str, enabled: bool, *, auto_lease: bool = False) -> dict[str, Any] | None:
         with self._lock:
             cam = self._cameras.get(cam_name)
             if not cam:
                 return None
             mac = str(cam["mac"]).upper()
             if mac in self._persisted:
-                self._persisted[mac]["enabled"] = bool(enabled)
-                self._save()
+                previous = self._persisted[mac]
+                self._persisted[mac] = dict(previous, enabled=bool(enabled))
+                if auto_lease:
+                    self._persisted[mac]["auto_lease"] = True
+                try:
+                    self._save()
+                except OSError:
+                    self._persisted[mac] = previous
+                    raise
             cam["enabled"] = bool(enabled)
             return dict(cam)
 

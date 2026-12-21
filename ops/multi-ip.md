@@ -78,3 +78,5 @@ default route changes, DNS updates, public forwarding or remote site edits.
    and stop only the new service, and verify removal of its interface, rule,
    route and two nft tables. Preserve rollback evidence and the lease pin.
    Confirm original video, AI and PTZ. Do not delete any Protect recordings.
+
+For automatic DHCP provisioning on dashboard toggles, see [automatic discovery](automatic-discovery.md).

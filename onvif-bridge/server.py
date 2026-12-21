@@ -386,10 +386,71 @@ CAMERA_IPS = camera_ips(os.getenv("PROTECT_CAMERA_IPS", ""))
 DISCOVERY_READY = threading.Event()
 
 
+def auto_policy(path):
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as f:
+        policy = json.load(f)
+    if (not WS_DISCOVERY_ENABLED or not PROTECT_DISCOVERY_CAMERA or not PTZ_CONTROLLER
+            or (policy["primary"], policy["controller"], policy["rtsp"]) != (HOST_IP, PTZ_CONTROLLER, RTSP_PORT)
+            or set(policy["ports"]).intersection(CAMERA_IPS)
+            or set(policy["ports"].values()).intersection(policy["protected"])
+            or len(set(policy["ports"].values())) != len(policy["ports"])):
+        raise ValueError("Invalid automatic camera policy")
+    return policy
+
+
+AUTO_POLICY = auto_policy(os.getenv("PROTECT_AUTO_FILE"))
+AUTO_ADDRESSES = {}
+TOGGLE_LOCK = threading.Lock()
+
+
+def managed(cam):
+    if not AUTO_POLICY or cam["name"] == PROTECT_DISCOVERY_CAMERA:
+        return False
+    mac = format_mac(cam["mac"]).replace(":", "")
+    return mac not in CAMERA_IPS and AUTO_POLICY["ports"].get(mac) == cam["port"]
+
+
+def requesting_lease(cam):
+    return managed(cam) and (cam["port"] in AUTO_POLICY["bootstrap"] or REGISTRY.lease_requested(cam))
+
+
+def lease_address(port):
+    # Linux SIOCGIFADDR, host network only. No subprocess or network privileges.
+    import fcntl
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            name = f"wyzecam{port}".encode("ascii")
+            raw = fcntl.ioctl(probe, 0x8915, struct.pack("256s", name))
+            addr = ipaddress.IPv4Address(raw[20:24])
+    except OSError:
+        return None
+    lan = ipaddress.IPv4Network(f"{HOST_IP}/24", strict=False)
+    if (addr not in lan or addr in (lan.network_address, lan.broadcast_address)
+            or str(addr) in (HOST_IP, PTZ_CONTROLLER, *CAMERA_IPS.values())):
+        return None
+    return str(addr)
+
+
 def camera_host(cam):
     if cam["name"] == PROTECT_DISCOVERY_CAMERA:
         return HOST_IP
+    if requesting_lease(cam):
+        return AUTO_ADDRESSES.get(cam["port"])
     return CAMERA_IPS.get(format_mac(cam["mac"]).replace(":", ""), HOST_IP)
+
+
+def toggle_allowed(source, headers):
+    if not AUTO_POLICY:
+        return True
+    origin = headers.get("Origin")
+    return bool((ONVIF_AUTH_REQUIRED or (PTZ_DASHBOARD_IP and source == PTZ_DASHBOARD_IP))
+                and headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "application/json"
+                and ((ONVIF_AUTH_REQUIRED and not origin) or
+                     (origin == f"http://{HOST_IP}:{DASHBOARD_PORT}"
+                      and headers.get("Host") == f"{HOST_IP}:{DASHBOARD_PORT}")))
 
 
 def adoption_records():
@@ -1255,7 +1316,7 @@ def discovery_targets(cameras, source):
         return []
     for cam in cameras:
         host = camera_host(cam)
-        if host != HOST_IP and sum(camera_host(c) == host for c in cameras) == 1:
+        if host and host != HOST_IP and sum(camera_host(c) == host for c in cameras) == 1:
             matches.append(cam)
     return matches
 
@@ -1263,7 +1324,7 @@ def discovery_targets(cameras, source):
 def send_match(sock, cam, msg_id, addr):
     payload = build_probe_match(cam, msg_id)
     host = camera_host(cam)
-    if not CAMERA_IPS:
+    if not (CAMERA_IPS or AUTO_POLICY):
         sock.sendto(payload, addr)
     else:
         # Linux IP_PKTINFO selects the alias without changing the primary
@@ -1274,6 +1335,8 @@ def send_match(sock, cam, msg_id, addr):
 
 def address_available(cam):
     host = camera_host(cam)
+    if not host or (requesting_lease(cam) and lease_address(cam["port"]) != host):
+        return False
     if host == HOST_IP:
         return True
     try:
@@ -1294,7 +1357,7 @@ def discovery_states(cameras):
         if not cam.get("enabled", True):
             state = "Disabled"
         elif not address_available(cam):
-            state = "Waiting for virtual IP"
+            state = "Requesting DHCP address" if requesting_lease(cam) else "Waiting for virtual IP"
         elif cam["name"] not in listening:
             state = "Listener unavailable"
         elif not WS_DISCOVERY_ENABLED or not DISCOVERY_READY.is_set():
@@ -1367,9 +1430,18 @@ def start_onvif_listener(cam: dict[str, Any]) -> bool:
         if name in _ACTIVE_LISTENERS:
             return False
         try:
-            if CAMERA_IPS and not (REGISTRY.get(name) or {}).get("enabled", False):
+            if (CAMERA_IPS or AUTO_POLICY) and not (REGISTRY.get(name) or {}).get("enabled", False):
                 return False
-            bind_ip = camera_host(cam) if CAMERA_IPS else "0.0.0.0"
+            if requesting_lease(cam):
+                lease = lease_address(port)
+                if not lease or lease != AUTO_ADDRESSES.get(port, lease):
+                    return False
+                if any(p != port and ip == lease for p, ip in AUTO_ADDRESSES.items()):
+                    return False
+                AUTO_ADDRESSES[port] = lease
+            bind_ip = camera_host(cam) if CAMERA_IPS or AUTO_POLICY else "0.0.0.0"
+            if not bind_ip:
+                return False
             srv = ThreadedTCPServer((bind_ip, port), make_handler(cam))
         except OSError as ex:
             print(f"[onvif] Failed to bind {name} on :{port}: {ex}", flush=True)
@@ -1461,8 +1533,9 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     "model": c["model"],
                     "fw": c.get("fw", "1.0.0"),
                     "port": int(c["port"]),
-                    "host": camera_host(c),
+                    "host": (endpoint_ip := camera_host(c) if address_available(c) else None),
                     "discovery": states[c["name"]],
+                    "can_request_lease": managed(c) and not requesting_lease(c),
                     "adoption_verified": adoption_date(c, records),
                     "width": camera_resolution(c)[0],
                     "height": camera_resolution(c)[1],
@@ -1474,7 +1547,7 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     "health": (h := get_combined_health(c["name"])),
                     "events": EVENTS.get_camera_event_status(c["name"]),
                     "keystone": compute_keystone_readiness(c, h, endpoint),
-                    "rtsp": get_rtsp_uri(c["name"], host=camera_host(c)),
+                    "rtsp": get_rtsp_uri(c["name"], host=endpoint_ip) if endpoint_ip else None,
                 }
                 for c in cur_cams
             ],
@@ -1631,8 +1704,17 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                 if not verify_wsse_or_basic(self.headers, None, ONVIF_USER, ONVIF_PASS):
                     self.send_error(401, "Unauthorized")
                     return
+                if not toggle_allowed(self.client_address[0], self.headers):
+                    self.send_error(403, "Use the authorized bridge dashboard")
+                    return
                 cam_name = path.removeprefix("/api/cameras/").removesuffix("/onvif").strip("/")
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0:
+                        raise ValueError
+                except ValueError:
+                    self.send_error(400, "Invalid content length")
+                    return
                 if length > MAX_BODY_BYTES:
                     self.send_error(413, "Payload Too Large")
                     return
@@ -1642,16 +1724,27 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                 except ValueError:
                     self.send_error(400, "Invalid JSON")
                     return
-                enabled = bool(req_data.get("enabled", True))
-                updated = REGISTRY.set_enabled(cam_name, enabled)
-                if not updated:
-                    self.send_error(404, "Unknown camera")
+                if not isinstance(req_data, dict) or type(req_data.get("enabled")) is not bool:
+                    self.send_error(400, "Expected boolean enabled")
                     return
-                if enabled:
-                    start_onvif_listener(updated)
-                    WATCHDOG.ensure_protect_streams([cam_name])
-                else:
-                    stop_onvif_listener(cam_name)
+                enabled = req_data["enabled"]
+                with TOGGLE_LOCK:
+                    cam = REGISTRY.get(cam_name)
+                    if not cam:
+                        self.send_error(404, "Unknown camera")
+                        return
+                    try:
+                        updated = REGISTRY.set_enabled(cam_name, enabled, auto_lease=managed(cam))
+                    except OSError:
+                        self.send_error(503, "Could not save ONVIF request")
+                        return
+                    if enabled:
+                        if requesting_lease(updated) and cam_name in _ACTIVE_LISTENERS and not camera_host(updated):
+                            stop_onvif_listener(cam_name)
+                        start_onvif_listener(updated)
+                        WATCHDOG.ensure_protect_streams([cam_name])
+                    else:
+                        stop_onvif_listener(cam_name)
                 body = json.dumps({"ok": True, "camera": updated}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1877,11 +1970,11 @@ def main() -> None:
         threading.Thread(target=ws_discovery_loop, daemon=True).start()
 
     while True:
-        time.sleep(10 if CAMERA_IPS else 60)
+        time.sleep(3 if AUTO_POLICY else 10 if CAMERA_IPS else 60)
         # The host DHCP unit can finish later than Docker at boot.
-        if CAMERA_IPS:
+        if CAMERA_IPS or AUTO_POLICY:
             for cam in REGISTRY.enabled_cameras():
-                if address_available(cam):
+                if requesting_lease(cam) or address_available(cam):
                     start_onvif_listener(cam)
 
 

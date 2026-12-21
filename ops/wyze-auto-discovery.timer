@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch Wyze ONVIF toggles and recover camera leases after boot
+
+[Timer]
+OnBootSec=15
+OnUnitInactiveSec=5
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

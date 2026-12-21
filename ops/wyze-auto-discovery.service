@@ -1,0 +1,16 @@
+[Unit]
+Description=Reconcile authorized Wyze camera DHCP requests
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/wyze-auto-discovery
+TimeoutStartSec=20
+NoNewPrivileges=yes
+ProtectHome=tmpfs
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX

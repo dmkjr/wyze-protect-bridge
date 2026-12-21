@@ -560,7 +560,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   <dialog id="adopt-modal">
     <h2>Adopt into UniFi Protect &amp; Keystone AI</h2>
-    <p>Enable <strong>Discover Third-Party Cameras</strong> in UniFi Protect → Settings → System → Advanced. ONVIF enables the endpoint. Discoverable means the bridge can advertise it to Protect. Adoption dates reflect the last recorder check. For cameras marked “Needs separate IP”, assign a dedicated address before adoption. For discoverable cameras, use the <strong>?</strong> icon → <strong>Try Advanced Adoption</strong> with the endpoints below. Pair adopted cameras with your <strong>Keystone virtual AI Port</strong> for local smart detections, descriptions, faces, Smart Audio, and Find Anything search.</p>
+    <p>Enable <strong>Discover Third-Party Cameras</strong> in UniFi Protect → Settings → System → Advanced. For cameras configured for automatic discovery, turning ONVIF on requests a local DHCP address. Wait for Discoverable, then select the camera in Protect to adopt it. Discoverable means the bridge can advertise it to Protect. Adoption dates reflect the last recorder check. For cameras marked “Needs separate IP”, assign a dedicated address before adoption. For discoverable cameras, use the <strong>?</strong> icon → <strong>Try Advanced Adoption</strong> with the endpoints below. Pair adopted cameras with your <strong>Keystone virtual AI Port</strong> for local smart detections, descriptions, faces, Smart Audio, and Find Anything search.</p>
     <p id="keystone-summary" style="font-size: 0.82rem; font-weight: 600;"></p>
     <table class="kv-table">
       <thead><tr><th>Camera</th><th>ONVIF Address</th><th>RTSP Stream</th><th>Keystone AI</th><th>PTZ</th></tr></thead>
@@ -726,7 +726,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ enabled: nextEnabled })
         });
-        toast(res.ok ? `${cam} ${nextEnabled ? 'ONVIF enabled' : 'ONVIF disabled'}` : `Toggle failed (${res.status})`);
+        if (res.status === 403) toast('Use the authorized bridge dashboard to change ONVIF.');
+        else toast(res.ok ? `${cam} ${nextEnabled ? 'ONVIF enabled' : 'ONVIF disabled'}` : `Toggle failed (${res.status})`);
         load();
       } catch {
         toast('Toggle request failed');
@@ -768,6 +769,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return ` · ${n} B`;
     }
 
+    function endpointAddress(c) {
+      return c.enabled && !c.can_request_lease && c.host && c.rtsp ? `${c.host}:${Number(c.port)}` : '';
+    }
+
+    function endpointButtons(c) {
+      if (c.enabled && c.can_request_lease) {
+        return `<button type="button" class="btn" data-toggle-cam="${esc(c.name)}" data-next-enabled="1">Make discoverable</button>`;
+      }
+      const address = endpointAddress(c);
+      if (!address) return '';
+      return `<button class="copy-btn" type="button" data-copy="${esc(address)}" data-label="ONVIF address">
+          <span class="lbl">ONVIF</span><span>${esc(address)}</span>
+        </button>
+        <button class="copy-btn" type="button" data-copy="${esc(c.rtsp)}" data-label="RTSP URL">
+          <span class="lbl">RTSP</span><span>${esc(c.rtsp.replace('rtsp://', ''))}</span>
+        </button>`;
+    }
+
     function protectStatus(c) {
       const adoption = c.adoption_verified ? 'Adopted (verified ' + c.adoption_verified + ')' : 'Adoption unverified';
       return (c.discovery || 'Discovery unknown') + ' · ' + adoption;
@@ -793,14 +812,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const ts = Date.now();
 
       grid.innerHTML = cams.map(c => {
-        const onvifAddr = `${c.host || host}:${c.port}`;
         const safeName = esc(c.name);
         const safeNick = esc(c.nickname);
         const safeModel = esc(c.model);
         const safeFw = esc(c.fw);
         const safeMac = esc(c.mac);
-        const safeOnvif = esc(onvifAddr);
-        const safeRtsp = esc(c.rtsp);
         const mediaHtml = state.mode === 'live'
           ? `<iframe src="http://${esc(host)}:${Number(go2rtcPort)}/stream.html?src=${encodeURIComponent(c.name)}&mode=webrtc,mse" allow="autoplay; fullscreen" loading="lazy" title="${safeNick} live stream"></iframe>`
           : `<img src="/api/snapshot/${encodeURIComponent(c.name)}?t=${ts}" alt="${safeNick} snapshot" loading="lazy" />`;
@@ -854,14 +870,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 </div>
               </div>
               <div class="cam-meta" data-discovery="${safeName}">${esc(protectStatus(c))}</div>
-              <div class="endpoints">
-                <button class="copy-btn" type="button" data-copy="${safeOnvif}" data-label="ONVIF address">
-                  <span class="lbl">ONVIF</span><span>${safeOnvif}</span>
-                </button>
-                <button class="copy-btn" type="button" data-copy="${safeRtsp}" data-label="RTSP URL">
-                  <span class="lbl">RTSP</span><span>${esc(c.host || host)}:${Number(state.data.rtsp_port)}/${esc(c.rtsp.split("/").pop())}</span>
-                </button>
-              </div>
+              <div class="endpoints" data-endpoints="${safeName}">${endpointButtons(c)}</div>
               ${ptzHtml}
             </div>
           </article>`;
@@ -906,13 +915,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     });
 
+    function updateAdoptionRows(enabledCams) {
+      document.getElementById('adopt-rows').innerHTML = enabledCams.map(c => {
+        const kr = c.keystone || {};
+        const aiLabel = kr.ready ? `Ready (${kr.score}/${kr.max_score})` : `Check (${kr.score || 0}/${kr.max_score || 4})`;
+        return `<tr><td>${esc(c.nickname)}<br>${esc(protectStatus(c))}</td><td class="mono">${esc(endpointAddress(c) || "—")}</td><td class="mono">${esc(endpointAddress(c) ? c.rtsp : "—")}</td><td>${esc(aiLabel)}</td><td>${c.ptz ? 'Yes' : '—'}</td></tr>`;
+      }).join('');
+    }
+
     function updateTelemetryInPlace(data) {
+      const prior = new Map((state.data?.cameras || []).map(c => [c.name, c]));
       state.data = data;
       const cams = data.cameras || [];
       const enabledCams = cams.filter(c => c.enabled);
       document.getElementById('m-count').textContent = `${cams.length} Camera${cams.length === 1 ? '' : 's'}`;
       document.getElementById('m-slots').textContent = `${enabledCams.filter(c => c.discovery === 'Discoverable').length} discoverable`;
+      updateAdoptionRows(enabledCams);
       for (const c of cams) {
+        const prev = prior.get(c.name);
+        if (!prev || c.host !== prev.host || c.rtsp !== prev.rtsp || c.enabled !== prev.enabled || c.can_request_lease !== prev.can_request_lease) {
+          const box = document.querySelector(`[data-endpoints="${CSS.escape(c.name)}"]`);
+          if (box) box.innerHTML = endpointButtons(c);
+        }
         const discovery = document.querySelector(`[data-discovery="${CSS.escape(c.name)}"]`);
         if (discovery) discovery.textContent = protectStatus(c);
         const el = document.querySelector(`[data-health-chip="${CSS.escape(c.name)}"]`);
@@ -966,11 +990,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         ? `Keystone (${ks.url}): ${ks.reachable ? '● Reachable' : '▲ Unreachable'} · ONVIF enabled: ${enabledCams.length}`
         : `Keystone ONVIF enabled: ${enabledCams.length} · AAC Smart Audio: ${state.data.audio_aac ? 'Ready' : 'Off'} · ONVIF Events: ${state.data.onvif_events ? 'Enabled' : 'Off'}`;
       document.getElementById('adopt-creds').textContent = `ONVIF Username: ${state.data.onvif_user}  |  Password: ${state.data.onvif_pass_hint}`;
-      document.getElementById('adopt-rows').innerHTML = enabledCams.map(c => {
-        const kr = c.keystone || {};
-        const aiLabel = kr.ready ? `Ready (${kr.score}/${kr.max_score})` : `Check (${kr.score || 0}/${kr.max_score || 4})`;
-        return `<tr><td>${esc(c.nickname)}<br>${esc(protectStatus(c))}</td><td class="mono">${esc(c.host || state.data.host_ip)}:${Number(c.port)}</td><td class="mono">${esc(c.rtsp)}</td><td>${esc(aiLabel)}</td><td>${c.ptz ? 'Yes' : '—'}</td></tr>`;
-      }).join('');
+      updateAdoptionRows(enabledCams);
       applyCols(state.cols);
       applyMode(state.mode);
     }
