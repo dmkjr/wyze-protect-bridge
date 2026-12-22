@@ -207,7 +207,7 @@ class StreamWatchdog:
 
     def set_camera_stream(self, cam_name: str, action: str) -> dict[str, Any]:
         """Stop/start the engine's producer pull for a camera via wyze-bridge."""
-        path = f"/api/cameras/{urllib.parse.quote(cam_name)}/stream"
+        path = f"/api/cameras/{urllib.parse.quote(cam_name, safe='')}/stream"
         body = json.dumps({"action": action}).encode("utf-8")
         try:
             req = urllib.request.Request(

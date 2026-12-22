@@ -559,6 +559,37 @@ class TestDisabledCameras(unittest.TestCase):
                 [("dayroom_cam", "stop"), ("dayroom_cam", "start")],
             )
 
+    def test_toggle_reports_failure_when_engine_stream_stop_fails(self):
+        import json
+        import threading
+        import urllib.error
+        import urllib.request
+
+        with patch.object(server, "ONVIF_AUTH_REQUIRED", False), patch.object(
+            server, "AUTO_POLICY", None
+        ), patch.object(server.WATCHDOG, "ensure_protect_streams"), patch.object(
+            server.WATCHDOG, "set_camera_stream", return_value={"ok": False, "error": "boom"}
+        ), patch.dict(
+            server._ACTIVE_LISTENERS, {}, clear=True
+        ), patch.object(server, "start_onvif_listener", return_value=True):
+            dash = server.ThreadedTCPServer(
+                ("127.0.0.1", 0), server.make_dashboard_handler([dict(SAMPLE_CAM)])
+            )
+            port = dash.server_address[1]
+            threading.Thread(target=dash.serve_forever, daemon=True).start()
+            self.addCleanup(lambda: (dash.shutdown(), dash.server_close()))
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/cameras/dayroom_cam/onvif",
+                data=json.dumps({"enabled": False}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ex:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ex.exception.code, 502)
+            # The intent was persisted even though the engine call failed.
+            self.assertFalse(self.reg.get("dayroom_cam")["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

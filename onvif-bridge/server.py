@@ -1772,15 +1772,27 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     except OSError:
                         self.send_error(503, "Could not save ONVIF request")
                         return
+                    stream_result = None
                     if enabled:
                         if requesting_lease(updated) and cam_name in _ACTIVE_LISTENERS and not camera_host(updated):
                             stop_onvif_listener(cam_name)
                         start_onvif_listener(updated)
-                        WATCHDOG.set_camera_stream(cam_name, "start")
+                        stream_result = WATCHDOG.set_camera_stream(cam_name, "start")
                         WATCHDOG.ensure_protect_streams([cam_name])
                     else:
                         stop_onvif_listener(cam_name)
-                        WATCHDOG.set_camera_stream(cam_name, "stop")
+                        stream_result = WATCHDOG.set_camera_stream(cam_name, "stop")
+                    # The registry write already succeeded; a failed engine
+                    # stream call must not be reported as a clean disable.
+                    if isinstance(stream_result, dict) and not stream_result.get("ok"):
+                        # Fail loud on stop (video keeps being pulled); on a
+                        # failed start the camera is ONVIF-ready anyway, so
+                        # report success and let the dashboard retry.
+                        if not enabled:
+                            self.send_error(
+                                502, "Camera saved but the engine stream stop failed"
+                            )
+                            return
                 body = json.dumps({"ok": True, "camera": updated}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")

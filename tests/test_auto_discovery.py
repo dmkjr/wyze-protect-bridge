@@ -150,6 +150,7 @@ class AutoDiscoveryTest(unittest.TestCase):
                 with (
                     patch.object(server, "lease_address", return_value="192.0.2.43"),
                     patch.object(server, "ThreadedTCPServer") as listener,
+                    patch.object(server.WATCHDOG, "set_camera_stream", return_value={"ok": True}),
                 ):
                     self.assertTrue(server.start_onvif_listener(cam))
                     self.assertEqual(listener.call_args.args[0], ("192.0.2.43", 8003))
