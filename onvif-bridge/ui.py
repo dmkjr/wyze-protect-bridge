@@ -335,6 +335,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .chip.warn { color: #fbbf24; }
     .chip.protect { color: #60a5fa; }
 
+    .media-off {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: repeating-linear-gradient(135deg, #0b0f16 0 12px, #0e141d 12px 24px);
+    }
+
+    .media-off-inner {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      color: #64748b;
+      font-size: 0.8rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .media-off-icon { font-size: 1.6rem; color: #475569; }
+
     .card-body {
       padding: 14px 16px 15px;
       display: flex;
@@ -537,6 +560,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="seg" role="group" aria-label="Camera filter">
           <button class="active" data-filter="all" type="button">All</button>
           <button data-filter="enabled" type="button">ONVIF enabled</button>
+          <button data-filter="off" type="button">Off</button>
           <button data-filter="ptz" type="button">PTZ</button>
         </div>
       </div>
@@ -798,6 +822,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cams = state.data.cameras.filter(c => {
         if (state.filter === 'ptz' && !c.ptz) return false;
         if (state.filter === 'enabled' && !c.enabled) return false;
+        if (state.filter === 'off' && c.enabled) return false;
         if (state.query && !`${c.nickname} ${c.name} ${c.model}`.toLowerCase().includes(state.query)) return false;
         return true;
       });
@@ -817,7 +842,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const safeModel = esc(c.model);
         const safeFw = esc(c.fw);
         const safeMac = esc(c.mac);
-        const mediaHtml = state.mode === 'live'
+        const mediaHtml = !c.enabled
+          ? `<div class="media-off"><div class="media-off-inner"><span class="media-off-icon">⏻</span><span>Camera disabled</span></div></div>`
+          : state.mode === 'live'
           ? `<iframe src="http://${esc(host)}:${Number(go2rtcPort)}/stream.html?src=${encodeURIComponent(c.name)}&mode=webrtc,mse" allow="autoplay; fullscreen" loading="lazy" title="${safeNick} live stream"></iframe>`
           : `<img src="/api/snapshot/${encodeURIComponent(c.name)}?t=${ts}" alt="${safeNick} snapshot" loading="lazy" />`;
 
@@ -851,7 +878,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="media">
               ${mediaHtml}
               <div class="media-badges">
-                ${statusChip}
+                ${!c.enabled ? `<span class="chip warn">⏻ Disabled</span>` : statusChip}
                 <span class="chip protect" data-relay-chip="${safeName}" style="${c.keystone?.ready ? '' : 'display:none'}">Relay active</span>
                 ${c.ptz ? '<span class="chip ptz">PTZ</span>' : `<span class="chip">${safeModel}</span>`}
               </div>
@@ -863,10 +890,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <div class="cam-meta">${safeModel} · FW ${safeFw} · ${safeMac}</div>
                 </div>
                 <div style="display:flex; gap:6px; align-items:center;">
-                  <button class="btn" style="height:30px; padding:0 9px; font-size:0.72rem; ${c.enabled ? 'border-color:var(--ok); color:var(--ok); background:var(--ok-soft);' : ''}" type="button" data-toggle-cam="${safeName}" data-next-enabled="${c.enabled ? '0' : '1'}">${c.enabled ? 'ONVIF on' : 'ONVIF off'}</button>
-                  ${c.wakeable ? `<button class="ptz-btn" type="button" title="Wake battery/doorbell camera" aria-label="Wake camera" data-wake-cam="${safeName}">☀</button>` : ''}
+                  <button class="btn" style="height:30px; padding:0 9px; font-size:0.72rem; ${c.enabled ? 'border-color:var(--ok); color:var(--ok); background:var(--ok-soft);' : 'border-color:var(--warn); color:var(--warn); background:var(--warn-soft);'}" type="button" data-toggle-cam="${safeName}" data-next-enabled="${c.enabled ? '0' : '1'}" title="${c.enabled ? 'Disable this camera' : 'Re-enable this camera'}">${c.enabled ? 'ONVIF on' : '⏻ Enable'}</button>
+                  ${c.enabled && c.wakeable ? `<button class="ptz-btn" type="button" title="Wake battery/doorbell camera" aria-label="Wake camera" data-wake-cam="${safeName}">☀</button>` : ''}
                   ${c.enabled ? `<button class="ptz-btn" type="button" title="Send test ONVIF motion event" aria-label="Send test motion event" data-motion-cam="${safeName}">⚡</button>` : ''}
-                  <button class="ptz-btn" type="button" title="Reset stream" aria-label="Reset stream" data-reset-cam="${safeName}">↻</button>
+                  ${c.enabled ? `<button class="ptz-btn" type="button" title="Reset stream" aria-label="Reset stream" data-reset-cam="${safeName}">↻</button>` : ''}
                 </div>
               </div>
               <div class="cam-meta" data-discovery="${safeName}">${esc(protectStatus(c))}</div>
@@ -928,7 +955,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       state.data = data;
       const cams = data.cameras || [];
       const enabledCams = cams.filter(c => c.enabled);
-      document.getElementById('m-count').textContent = `${cams.length} Camera${cams.length === 1 ? '' : 's'}`;
+      document.getElementById('m-count').textContent = `${enabledCams.length} / ${cams.length} Active`;
       document.getElementById('m-slots').textContent = `${enabledCams.filter(c => c.discovery === 'Discoverable').length} discoverable`;
       updateAdoptionRows(enabledCams);
       for (const c of cams) {
@@ -981,7 +1008,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const cams = state.data.cameras || [];
       const enabledCams = cams.filter(c => c.enabled);
       const ks = state.data.keystone || {};
-      document.getElementById('m-count').textContent = `${cams.length} Camera${cams.length === 1 ? '' : 's'}`;
+      document.getElementById('m-count').textContent = `${enabledCams.length} / ${cams.length} Active`;
       document.getElementById('m-slots').textContent = `${enabledCams.filter(c => c.discovery === 'Discoverable').length} discoverable`;
       document.getElementById('m-audio').textContent = state.data.audio_aac ? 'AAC Audio ON' : 'Video Only';
       document.getElementById('m-rtsp').textContent = `RTSP :${state.data.rtsp_port}`;

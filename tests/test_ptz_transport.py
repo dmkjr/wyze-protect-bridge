@@ -1,5 +1,6 @@
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -13,6 +14,13 @@ class TransportTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(server, "PTZ_URL", server.WYZE_BRIDGE_URL))
         self.request = self.enterContext(patch.object(server, "ptz_request"))
+        reg = server.CameraRegistry(str(Path(__file__).parent / "_ptz_registry.json"))
+        self.enterContext(patch.object(server, "REGISTRY", reg))
+        self.addCleanup(lambda: Path(server.REGISTRY.registry_file).unlink(missing_ok=True))
+        reg.seed_static([
+            dict(SAMPLE_CAM, enabled=True),
+            dict(SAMPLE_CAM, name="other", port=8003, enabled=True),
+        ])
 
     def invert_direct_camera(self):
         name = SAMPLE_CAM["name"]

@@ -350,8 +350,20 @@ class TestExternalCamerasAndLiveHttp(unittest.TestCase):
 
     def test_live_http_dashboard_and_onvif_endpoints(self):
         import json
+        import tempfile
         import threading
         import urllib.request
+
+        # Seed a registry mirroring production (main() seeds before serving) so the
+        # enabled-state gate in the handlers resolves this camera.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        reg = server.CameraRegistry(str(Path(folder.name) / "registry.json"))
+        reg.seed_static([dict(SAMPLE_CAM, enabled=True)])
+        self.addCleanup(lambda: Path(folder.name).joinpath("registry.json").unlink(missing_ok=True))
+        reg_patch = patch.object(server, "REGISTRY", reg)
+        reg_patch.start()
+        self.addCleanup(reg_patch.stop)
 
         dash = server.ThreadedTCPServer(("127.0.0.1", 0), server.make_dashboard_handler([SAMPLE_CAM]))
         dash_port = dash.server_address[1]
@@ -409,6 +421,143 @@ class TestExternalCamerasAndLiveHttp(unittest.TestCase):
         wd.inspect_streams_payload(p2, now=20.0)
         # (250,000 bytes * 8) / (10s * 1000) = 200.0 kbps
         self.assertEqual(wd.get_metrics("dayroom_cam")["bitrate_kbps"], 200.0)
+
+
+class TestDisabledCameras(unittest.TestCase):
+    """A camera disabled via the registry must be invisible to every serving path."""
+
+    def setUp(self):
+        import tempfile
+
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        reg = server.CameraRegistry(str(Path(self.folder.name) / "registry.json"))
+        reg.seed_static([dict(SAMPLE_CAM, enabled=True)])
+        reg_patch = patch.object(server, "REGISTRY", reg)
+        reg_patch.start()
+        self.addCleanup(reg_patch.stop)
+        self.reg = reg
+
+    def test_camera_enabled_gate(self):
+        self.assertTrue(server.camera_enabled(self.reg.get("dayroom_cam")))
+        self.reg.set_enabled("dayroom_cam", False)
+        self.assertFalse(server.camera_enabled(self.reg.get("dayroom_cam")))
+        self.assertFalse(server.camera_enabled(None))
+
+    def test_disabled_camera_listener_refuses_soap_and_snapshot(self):
+        import threading
+        import urllib.error
+        import urllib.request
+
+        cam = self.reg.get("dayroom_cam")
+        srv = server.ThreadedTCPServer(("127.0.0.1", 0), server.make_handler(cam))
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+
+        soap = (
+            b'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
+            b'<s:Body><tds:GetDeviceInformation xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/>'
+            b"</s:Body></s:Envelope>"
+        )
+        # Enabled: GET /snapshot is served (go2rtc is unreachable here, so the
+        # upstream fetch fails; the enabled camera must not 404 on the gate).
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/snapshot", timeout=3)
+        except urllib.error.HTTPError as ex:
+            self.assertNotEqual(ex.code, 404, "enabled camera hit the disabled gate")
+        except OSError:
+            pass
+
+        self.reg.set_enabled("dayroom_cam", False)
+
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/onvif/device_service", data=soap, method="POST"
+            )
+            urllib.request.urlopen(req, timeout=3)
+        self.assertEqual(denied.exception.code, 404)
+        with self.assertRaises(urllib.error.HTTPError) as snap:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/snapshot", timeout=3)
+        self.assertEqual(snap.exception.code, 404)
+
+    def test_disabled_camera_dashboard_actions_rejected(self):
+        import json
+        import threading
+        import urllib.error
+        import urllib.request
+
+        self.reg.set_enabled("dayroom_cam", False)
+        dash = server.ThreadedTCPServer(("127.0.0.1", 0), server.make_dashboard_handler([dict(SAMPLE_CAM)]))
+        port = dash.server_address[1]
+        threading.Thread(target=dash.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (dash.shutdown(), dash.server_close()))
+        base = f"http://127.0.0.1:{port}"
+
+        for suffix, payload in (
+            ("api/snapshot/dayroom_cam", None),
+            ("api/ptz/dayroom_cam", {"home": True}),
+            ("api/restart-stream/dayroom_cam", {}),
+            ("api/cameras/dayroom_cam/wake", {}),
+        ):
+            with self.subTest(path=suffix):
+                data = json.dumps(payload).encode() if payload is not None else None
+                req = urllib.request.Request(base + "/" + suffix, data=data, method="POST" if data else "GET")
+                with self.assertRaises(urllib.error.HTTPError) as ex:
+                    urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(ex.exception.code, 404)
+
+    def test_disabled_camera_excluded_from_enabled_and_listener_paths(self):
+        self.reg.set_enabled("dayroom_cam", False)
+        self.assertEqual(self.reg.enabled_cameras(), [])
+        self.assertEqual([c["name"] for c in self.reg.all_cameras()], ["dayroom_cam"])
+        with patch.dict(server._ACTIVE_LISTENERS, {}, clear=True):
+            self.assertFalse(server.start_onvif_listener(self.reg.get("dayroom_cam")))
+            self.assertNotIn("dayroom_cam", server._ACTIVE_LISTENERS)
+
+    def test_toggle_endpoint_disables_and_reenables(self):
+        import json
+        import threading
+        import urllib.request
+
+        def close_listeners():
+            for name, srv in list(server._ACTIVE_LISTENERS.items()):
+                srv.shutdown()
+                srv.server_close()
+            server._ACTIVE_LISTENERS.clear()
+
+        with patch.object(server, "ONVIF_AUTH_REQUIRED", False), patch.object(
+            server, "AUTO_POLICY", None
+        ), patch.object(server.WATCHDOG, "ensure_protect_streams"), patch.object(
+            server.WATCHDOG, "set_camera_stream"
+        ) as stream, patch.dict(
+            server._ACTIVE_LISTENERS, {}, clear=True
+        ), patch.object(server, "start_onvif_listener", return_value=True) as start:
+            dash = server.ThreadedTCPServer(("127.0.0.1", 0), server.make_dashboard_handler([dict(SAMPLE_CAM)]))
+            port = dash.server_address[1]
+            threading.Thread(target=dash.serve_forever, daemon=True).start()
+            self.addCleanup(lambda: (dash.shutdown(), dash.server_close()))
+            url = f"http://127.0.0.1:{port}/api/cameras/dayroom_cam/onvif"
+
+            def toggle(enabled):
+                req = urllib.request.Request(
+                    url, data=json.dumps({"enabled": enabled}).encode(),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    return json.load(r)
+
+            self.assertTrue(toggle(False)["camera"]["enabled"] is False)
+            self.assertFalse(self.reg.get("dayroom_cam")["enabled"])
+            start.assert_not_called()
+            stream.assert_called_once_with("dayroom_cam", "stop")
+            self.assertTrue(toggle(True)["camera"]["enabled"] is True)
+            self.assertTrue(self.reg.get("dayroom_cam")["enabled"])
+            start.assert_called_once()
+            self.assertEqual(
+                [c.args for c in stream.call_args_list],
+                [("dayroom_cam", "stop"), ("dayroom_cam", "start")],
+            )
 
 
 if __name__ == "__main__":

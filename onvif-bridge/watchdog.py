@@ -25,8 +25,10 @@ class StreamWatchdog:
         stall_checks: int = 2,
         audio_aac: bool = True,
         substream: bool = False,
+        wyze_bridge_url: str = "http://127.0.0.1:5000",
     ) -> None:
         self.go2rtc_url = go2rtc_url.rstrip("/")
+        self.wyze_bridge_url = wyze_bridge_url.rstrip("/")
         self.rtsp_port = rtsp_port
         self.go2rtc_yaml = go2rtc_yaml
         self.check_interval = check_interval
@@ -202,6 +204,21 @@ class StreamWatchdog:
                 }
 
         return to_reset
+
+    def set_camera_stream(self, cam_name: str, action: str) -> dict[str, Any]:
+        """Stop/start the engine's producer pull for a camera via wyze-bridge."""
+        path = f"/api/cameras/{urllib.parse.quote(cam_name)}/stream"
+        body = json.dumps({"action": action}).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                f"{self.wyze_bridge_url}{path}", data=body, method="POST"
+            )
+            req.add_header("Content-Type", "application/json")
+            with urllib.request.urlopen(req, timeout=10) as response:
+                response.read()
+        except Exception as ex:
+            return {"ok": False, "camera": cam_name, "error": f"{type(ex).__name__}: {ex}"}
+        return {"ok": True, "camera": cam_name, "action": action}
 
     def ensure_external_streams(
         self, ext_cams: list[dict[str, Any]], existing_streams: dict[str, Any] | None = None

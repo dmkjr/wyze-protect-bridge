@@ -74,6 +74,7 @@ WATCHDOG = StreamWatchdog(
     go2rtc_yaml=GO2RTC_YAML,
     audio_aac=PROTECT_AUDIO_AAC,
     substream=PROTECT_SUBSTREAM,
+    wyze_bridge_url=WYZE_BRIDGE_URL,
 )
 REGISTRY = CameraRegistry(
     registry_file=REGISTRY_FILE,
@@ -194,6 +195,11 @@ def format_mac(mac: str) -> str:
     if len(clean) == 12:
         return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
     return mac
+
+
+def camera_enabled(cam: dict[str, Any] | None) -> bool:
+    """True unless the camera is explicitly disabled in the registry."""
+    return bool(cam is not None and cam.get("enabled", True))
 
 
 def verify_wsse_or_basic(
@@ -1205,6 +1211,9 @@ def make_handler(cam: dict[str, Any]):
             print(f"[{name}:{port}] {self.address_string()} {fmt % args}", flush=True)
 
         def do_GET(self) -> None:
+            if not camera_enabled(REGISTRY.get(name)):
+                self.send_error(404, "Camera disabled")
+                return
             if not camera_host(cam):
                 self.send_error(503, "Camera address pending")
                 return
@@ -1243,6 +1252,9 @@ def make_handler(cam: dict[str, Any]):
             length = int(self.headers.get("Content-Length", "0"))
             if length > MAX_BODY_BYTES:
                 self.send_error(413, "Payload Too Large")
+                return
+            if not camera_enabled(REGISTRY.get(name)):
+                self.send_error(404, "Camera disabled")
                 return
             raw = self.rfile.read(length) if length else b""
             action = ""
@@ -1437,6 +1449,8 @@ def start_onvif_listener(cam: dict[str, Any]) -> bool:
     with _LISTENER_LOCK:
         if name in _ACTIVE_LISTENERS:
             return False
+        if not camera_enabled(cam) or not camera_enabled(REGISTRY.get(name)):
+            return False
         try:
             if (CAMERA_IPS or AUTO_POLICY) and not (REGISTRY.get(name) or {}).get("enabled", False):
                 return False
@@ -1490,10 +1504,12 @@ def camera_sync_loop(interval: float = 60.0) -> None:
         time.sleep(interval)
         try:
             newly_enabled = REGISTRY.sync_from_wyze_bridge(WYZE_BRIDGE_URL)
+            started = []
             for cam in newly_enabled:
-                start_onvif_listener(cam)
-            if newly_enabled:
-                WATCHDOG.ensure_protect_streams([c["name"] for c in newly_enabled])
+                if start_onvif_listener(cam):
+                    started.append(cam["name"])
+            if started:
+                WATCHDOG.ensure_protect_streams(started)
         except Exception as ex:
             print(f"[sync] wyze-bridge sync error: {ex}", flush=True)
 
@@ -1541,7 +1557,7 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                     "model": c["model"],
                     "fw": c.get("fw", "1.0.0"),
                     "port": int(c["port"]),
-                    "host": (endpoint_ip := camera_host(c) if address_available(c) else None),
+                    "host": (endpoint_ip := camera_host(c) if address_available(c) and c.get("enabled", True) else None),
                     "discovery": states[c["name"]],
                     "can_request_lease": managed(c) and not requesting_lease(c),
                     "adoption_verified": adoption_date(c, records),
@@ -1612,8 +1628,12 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
 
             if path.startswith("/api/snapshot/"):
                 cam_name = path.removeprefix("/api/snapshot/").strip("/")
-                if not _find_cam(cam_name):
+                cam = _find_cam(cam_name)
+                if not cam:
                     self.send_error(404, "Unknown camera")
+                    return
+                if not camera_enabled(REGISTRY.get(cam_name)):
+                    self.send_error(404, "Camera disabled")
                     return
                 try:
                     with urllib.request.urlopen(
@@ -1642,6 +1662,9 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                 cam = _find_cam(cam_name)
                 if not cam or not cam.get("ptz"):
                     self.send_error(404, "PTZ camera not found")
+                    return
+                if not camera_enabled(REGISTRY.get(cam_name)):
+                    self.send_error(404, "Camera disabled")
                     return
                 if not dashboard_motor_access(cam, self.client_address[0], self.headers):
                     self.send_error(403, "PTZ access denied")
@@ -1695,6 +1718,9 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                 cam = _find_cam(cam_name)
                 if not cam:
                     self.send_error(404, "Unknown camera")
+                    return
+                if not camera_enabled(REGISTRY.get(cam_name)):
+                    self.send_error(404, "Camera disabled")
                     return
                 if not dashboard_motor_access(cam, self.client_address[0], self.headers):
                     self.send_error(403, "Stream reset denied")
@@ -1750,9 +1776,11 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                         if requesting_lease(updated) and cam_name in _ACTIVE_LISTENERS and not camera_host(updated):
                             stop_onvif_listener(cam_name)
                         start_onvif_listener(updated)
+                        WATCHDOG.set_camera_stream(cam_name, "start")
                         WATCHDOG.ensure_protect_streams([cam_name])
                     else:
                         stop_onvif_listener(cam_name)
+                        WATCHDOG.set_camera_stream(cam_name, "stop")
                 body = json.dumps({"ok": True, "camera": updated}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1769,6 +1797,9 @@ def make_dashboard_handler(cameras: list[dict[str, Any]] | None = None):
                 cam = _find_cam(cam_name)
                 if not cam:
                     self.send_error(404, "Unknown camera")
+                    return
+                if not camera_enabled(REGISTRY.get(cam_name)):
+                    self.send_error(404, "Camera disabled")
                     return
                 res = wake_wyze_camera(
                     cam_name=cam["name"],
@@ -1883,6 +1914,8 @@ def maintain_motor(name: str, listener: ThreadedTCPServer) -> None:
 
 def probe_ptz(cam: dict, listener: ThreadedTCPServer | None = None) -> None:
     """Keep video discovery available while the control bridge starts."""
+    if not camera_enabled(cam) or not camera_enabled(REGISTRY.get(cam["name"])):
+        return
     for attempt in range(6):
         try:
             position(ptz_path(cam), cam["name"])
